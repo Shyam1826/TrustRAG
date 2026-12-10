@@ -1,4 +1,4 @@
-# TrustRAG — High-Assurance Enterprise RAG & Faithfulness Verification Engine
+# TrustRAG: A Self-Verifying Enterprise DocumentIntelligence System
 
 **TrustRAG** is a verifiable Retrieval-Augmented Generation (RAG) platform engineered for enterprise document intelligence, quantitative SQL analytics, and deterministic claim-level faithfulness auditing. Every synthesized response is either verified sentence-by-sentence against retrieved parent coordinates using **DeBERTa-v3 Natural Language Inference (NLI)** or dynamically routed through **Knowledge Gap Detection** into an explicitly disclaimed **Open-World Fallback** mode.
 
