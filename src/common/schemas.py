@@ -31,7 +31,7 @@ r"""
 """
 
 from enum import Enum
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -138,6 +138,7 @@ class ClaimAudit(StrictBaseModel):
     probabilities: Dict[str, float]
     verdict: Literal["ENTAILED", "CONTRADICTION", "NEUTRAL"]
     confidence: float
+    citations: List[str] = Field(default_factory=list)
 
 
 class TrustAuditReport(StrictBaseModel):
@@ -153,3 +154,6 @@ class TrustAuditReport(StrictBaseModel):
     verdict: Optional[str] = None
     source_attribution: Optional[str] = None
     gap_reason: Optional[str] = None
+    route: Optional[str] = None
+    sql_query: Optional[str] = None
+    tabular_results: Optional[List[Dict[str, Any]]] = None

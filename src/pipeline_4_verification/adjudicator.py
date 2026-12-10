@@ -18,8 +18,10 @@ r"""
    - draft_text (str, optional): Full synthesized draft text from `src/pipeline_3_generation/`.
 
 3. PROCESS UNDER THE HOOD:
-   - Dynamic Citation-to-Premise Routing:
+   - Dynamic Rightmost Citation-to-Premise Routing:
      * Parses citation tags dynamically from each claim string (`r'\[Doc-(\d+)\]'`).
+     * Binds each proposition to the terminal (rightmost) citation index `matches[-1]` of that claim sentence
+       to prevent prefix scaffolding or previous-line citations from corrupting premise alignment.
      * Maps extracted citation integer `k` to the specific retrieved context (`contexts[k - 1]`).
      * If no citation tag is detected, falls back gracefully to evaluating against the top-ranked
        context (`contexts[0]`) or concatenated fallback corpus.
@@ -179,13 +181,13 @@ class AuditAdjudicator:
 
             # 2. Document Carrier Scaffolding with Doc-X handles
             cleaned = re.sub(
-                r"^According\s+to\s+(?:\[Doc-\d+\]|(?:the\s+)?[A-Za-z0-9_.'/\s\[\]-]+?)[,:]\s*",
+                r"^According\s+to\s+(?:\[?Doc-\d+\]?|(?:the\s+)?[A-Za-z0-9_.'/\s\[\]-]+?)[,:]\s*",
                 "",
                 cleaned,
                 flags=re.IGNORECASE,
             )
             cleaned = re.sub(
-                r"^(?:As\s+(?:stated|noted|specified|detailed)\s+in|Based\s+on|Per)\s+(?:\[Doc-\d+\]|(?:the\s+)?[A-Za-z0-9_.'/\s\[\]-]+?)[,:]\s*",
+                r"^(?:As\s+(?:stated|noted|specified|detailed)\s+in|Based\s+on|Per)\s+(?:\[?Doc-\d+\]?|(?:the\s+)?[A-Za-z0-9_.'/\s\[\]-]+?)[,:]\s*",
                 "",
                 cleaned,
                 flags=re.IGNORECASE,
@@ -234,8 +236,8 @@ class AuditAdjudicator:
             )
 
             # 6. Inline and trailing citation stripping from hypothesis
-            cleaned = re.sub(r"^\[Doc-\d+\]\s*:?\s*", "", cleaned)
-            cleaned = re.sub(r"\s*\[Doc-\d+\]", "", cleaned)
+            cleaned = re.sub(r"^\[(?:Doc[\s:_-]*)?\d+\]\s*:?\s*", "", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(r"\s*\[(?:Doc[\s:_-]*)?\d+\]", "", cleaned, flags=re.IGNORECASE)
 
             # Strip leading/trailing punctuation and whitespace (preserving trailing period)
             cleaned = re.sub(r"^[\s,;:.-]+|[\s,;:-]+$", "", cleaned).strip()
@@ -246,6 +248,9 @@ class AuditAdjudicator:
         # Capitalize first character if lowercase
         if cleaned and cleaned[0].islower():
             cleaned = cleaned[0].upper() + cleaned[1:]
+
+        if cleaned and not cleaned.endswith("."):
+            cleaned += "."
 
         return cleaned
 
@@ -489,14 +494,17 @@ class AuditAdjudicator:
                     probabilities={"entailment": 1.0, "contradiction": 0.0, "neutral": 0.0},
                     verdict="ENTAILED",
                     confidence=1.0,
+                    citations=["Meta"],
                 )
                 audits.append(meta_audit)
                 continue
 
-            # 1. Parse citation tags dynamically from claim string or explicit claim attributes
-            cit_matches = re.findall(r"\[Doc-(\d+)\]", claim.claim_text, re.IGNORECASE)
+            raw_claim = claim.claim_text if hasattr(claim, "claim_text") else str(claim)
+
+            # 1. Extract citation index k from raw claim string FIRST
+            cit_matches = re.findall(r"\[Doc-(\d+)\]", raw_claim, re.IGNORECASE)
             if not cit_matches:
-                cit_matches = re.findall(r"\bDoc-(\d+)\b", claim.claim_text, re.IGNORECASE)
+                cit_matches = re.findall(r"\bDoc-(\d+)\b", raw_claim, re.IGNORECASE)
             if not cit_matches and getattr(claim, "cited_doc_ids", None):
                 for h in claim.cited_doc_ids:
                     m = re.search(r"Doc-(\d+)", str(h), re.IGNORECASE)
@@ -520,51 +528,62 @@ class AuditAdjudicator:
                     pass
 
             doc_handles = [f"Doc-{k}" for k in valid_indices]
-            clean_hyp = self._clean_hypothesis_for_nli(claim.claim_text)
+
+            # 2. Strip ALL prefixes, carrier wrappers, and citation tags from hypothesis
+            clean_hyp = self._clean_hypothesis_for_nli(raw_claim)
 
             # Multi-Citation Comparative Decomposition:
             # If claim cites multiple discrete documents and contains comparative conjunctions,
             # decompose into constituent independent clauses evaluated against corresponding document contexts.
-            if len(doc_handles) > 1 and self._COMPARATIVE_SPLIT_REGEX.search(claim.claim_text):
-                sub_parts = [p.strip() for p in self._COMPARATIVE_SPLIT_REGEX.split(claim.claim_text) if p.strip()]
+            if len(doc_handles) > 1 and self._COMPARATIVE_SPLIT_REGEX.search(raw_claim):
+                sub_parts = [p.strip() for p in self._COMPARATIVE_SPLIT_REGEX.split(raw_claim) if p.strip()]
                 if len(sub_parts) > 1:
                     for s_idx, part in enumerate(sub_parts):
-                        target_k = valid_indices[min(s_idx, len(valid_indices) - 1)]
+                        clause_cits = re.findall(r"\[Doc-(\d+)\]", part, re.IGNORECASE)
+                        if clause_cits:
+                            c_k = int(clause_cits[-1])
+                            target_k = c_k if 1 <= c_k <= len(context_list) else valid_indices[min(s_idx, len(valid_indices) - 1)]
+                        else:
+                            target_k = valid_indices[min(s_idx, len(valid_indices) - 1)]
                         target_handle = f"Doc-{target_k}"
-                        raw_doc_ctx = self._resolve_context_text(context_list[target_k - 1])
+                        target_ctx = context_list[target_k - 1]
+                        raw_doc_ctx = target_ctx.text if hasattr(target_ctx, "text") else (target_ctx if isinstance(target_ctx, str) else self._resolve_context_text(target_ctx))
                         clean_sub = self._clean_hypothesis_for_nli(part)
-                        p_win = self._extract_premise_window(clean_sub, raw_doc_ctx)
-                        target_premise = p_win if p_win else raw_doc_ctx
+                        if len(raw_doc_ctx) > self.premise_window_size:
+                            p_win = self._extract_premise_window(clean_sub, raw_doc_ctx)
+                            target_premise = p_win if p_win else raw_doc_ctx
+                        else:
+                            target_premise = raw_doc_ctx
 
                         batch_hypotheses.append(clean_sub)
                         batch_premises.append(target_premise)
                         batch_meta.append((idx, s_idx, len(sub_parts), target_handle, target_premise))
                     continue
 
-            # Standard Single or Unified Multi-Citation evaluation
-            if len(valid_indices) == 1:
-                k = valid_indices[0]
-                target_handle = f"Doc-{k}"
-                target_ctx = context_list[k - 1]
-                raw_context = self._resolve_context_text(target_ctx)
-                p_win = self._extract_premise_window(clean_hyp, raw_context)
-                target_premise = p_win if p_win else raw_context
-            elif len(valid_indices) > 1:
-                unified_parts = []
-                for k in valid_indices:
-                    raw_context = self._resolve_context_text(context_list[k - 1])
-                    if raw_context:
-                        p_win = self._extract_premise_window(clean_hyp, raw_context)
-                        unified_parts.append(f"[Doc-{k}]: {p_win or raw_context}")
-                target_premise = "\n\n---\n\n".join(unified_parts) if unified_parts else fallback_corpus
-                target_handle = ", ".join(doc_handles)
+            # Robust Rightmost (Terminal) Citation Target Resolution:
+            # Bind the proposition to the rightmost citation index (matches[-1]) of that claim sentence
+            # and map premise directly to contexts[k - 1].text (or string context)
+            if valid_indices:
+                target_k = valid_indices[-1]
+                target_handle = f"Doc-{target_k}"
+                target_ctx = context_list[target_k - 1]
+                raw_context = target_ctx.text if hasattr(target_ctx, "text") else (target_ctx if isinstance(target_ctx, str) else self._resolve_context_text(target_ctx))
+                if len(raw_context) > self.premise_window_size:
+                    p_win = self._extract_premise_window(clean_hyp, raw_context)
+                    target_premise = p_win if p_win else raw_context
+                else:
+                    target_premise = raw_context
             else:
                 # No citation tag detected: fall back to top-ranked context or concatenated top contexts
                 if context_list:
                     target_handle = "Doc-1"
-                    raw_context = self._resolve_context_text(context_list[0])
-                    p_win = self._extract_premise_window(clean_hyp, raw_context)
-                    target_premise = p_win if p_win else raw_context
+                    target_ctx = context_list[0]
+                    raw_context = target_ctx.text if hasattr(target_ctx, "text") else (target_ctx if isinstance(target_ctx, str) else self._resolve_context_text(target_ctx))
+                    if len(raw_context) > self.premise_window_size:
+                        p_win = self._extract_premise_window(clean_hyp, raw_context)
+                        target_premise = p_win if p_win else raw_context
+                    else:
+                        target_premise = raw_context
                 else:
                     target_handle = "General"
                     raw_fallback = self._resolve_context_text(fallback_corpus)
@@ -638,6 +657,7 @@ class AuditAdjudicator:
                         "contradiction": sum(r["probabilities"].get("contradiction", 0.0) for r in sub_res_list) / len(sub_res_list),
                         "neutral": sum(r["probabilities"].get("neutral", 0.0) for r in sub_res_list) / len(sub_res_list),
                     }
+                    citations_list = list(dict.fromkeys(r["handle"] for r in sub_res_list if r.get("handle")))
                     audit = ClaimAudit(
                         claim_id=claim.claim_id,
                         claim_text=claim.claim_text,
@@ -645,9 +665,14 @@ class AuditAdjudicator:
                         probabilities=avg_probs,
                         verdict=final_verdict,
                         confidence=final_conf,
+                        citations=citations_list,
                     )
                 else:
                     single_res = sub_res_list[0]
+                    cits = [single_res["handle"]] if single_res.get("handle") and single_res["handle"] != "General" else []
+                    if not cits:
+                        c_found = re.findall(r"Doc-\d+", claim.claim_text)
+                        cits = c_found if c_found else (["Doc-1"] if context_list else [])
                     audit = ClaimAudit(
                         claim_id=claim.claim_id,
                         claim_text=claim.claim_text,
@@ -655,6 +680,7 @@ class AuditAdjudicator:
                         probabilities=single_res["probabilities"],
                         verdict=single_res["verdict"],
                         confidence=single_res["confidence"],
+                        citations=cits,
                     )
                 audits.append(audit)
 

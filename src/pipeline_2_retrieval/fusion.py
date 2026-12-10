@@ -5,8 +5,8 @@ r"""
    - Role: Hybrid rank fusion and intent-adaptive document diversification engine.
    - Purpose: Combines dense semantic and sparse lexical ranking lists into a single,
      robust candidate list using Reciprocal Rank Fusion (RRF), eliminating the need for
-     arbitrary score calibration across disparate scoring scales, with strict per-document
-     quota diversification to prevent large corpora from starving smaller documents.
+     arbitrary score calibration across disparate scoring scales, with dynamic anti-starvation
+     quotas for comparative and multi-subject queries to ensure candidate diversity across sources.
 
 2. INPUT (IP):
    - dense_ranks (list[tuple[str, int, float]]): Ranked dense results from `src/pipeline_2_retrieval/search_dense.py`.
@@ -18,31 +18,28 @@ r"""
    - query (str, optional): Cleaned query string for intent-adaptive allocation.
    - is_comparative (bool, optional): Explicit override for comparative diversification intent.
    - doc_filter (str or list[str], optional): Explicit document routing filter.
+   - user_id, thread_id (str, optional): Tenant scoping filters.
 
 3. PROCESS UNDER THE HOOD:
-   - Evaluates the standard Reciprocal Rank Fusion formula:
-     RRF_Score(d) = sum_{s in systems} (1.0 / (k + rank_s(d)))
-   - Maintains an accumulator dictionary: `dict[child_id, float]`.
-   - Iterates through dense ranked pairs and adds `1.0 / (k + rank)`.
-   - Iterates through sparse ranked pairs and adds `1.0 / (k + rank)`.
-   - Deduplicates items across dense and sparse retrievers.
-   - Sorts candidate IDs descending by cumulative RRF score.
-   - Strict Diversification Quota Allocation:
-     * Exception Rule: When a single solitary document is targeted via `doc_filter` (or only 1
-       document exists in candidate set), allow candidates from that document to fill up to `top_n`.
-     * Comparative / Multi-Document Intent: Computes proportional dynamic quota
-       `max(1, top_n // min(num_docs, 4))` bounded by `max_chunks_per_doc`.
-     * General Multi-Document Intent: Enforces strict per-document quota ceiling (`max_chunks_per_doc`, default: 3).
-     * Backfill Pass: If quota-based selection produces fewer than `top_n` candidates, backfills from
-       the remaining highest-scoring candidates across all documents until `top_n` is fulfilled.
+   - Evaluates standard Reciprocal Rank Fusion:
+     `RRF_Score(d) = sum_{s in systems} (1.0 / (k + rank_s(d)))`
+   - Maintains an accumulator dictionary and sums inverted rank reciprocals for dense and sparse results.
+   - Sorts candidates descending by cumulative RRF score.
+   - Dynamic Anti-Starvation & Diversification Quotas:
+     * Analyzes query for comparative, contrasting, or multi-subject patterns dynamically.
+     * When multiple distinct entities or source documents match, executes an anti-starvation
+       pass to ensure the top candidate pool includes top-ranked passages from each distinct
+       matched source rather than allowing a single document to monopolize all top-K slots.
+     * Enforces per-document quota ceilings (`effective_quota`) to balance representation.
+     * Backfills remaining slots from highest-scoring unselected candidates.
 
 4. OUTPUT (OP):
    - list[tuple[str, float]]: List of `(child_id, rrf_score)` candidate tuples.
-   - Consumed by: `src/pipeline_2_retrieval/reranker.py` for cross-encoder reranking.
+   - Consumed by: `src/pipeline_2_retrieval/reranker.py` and `src/main.py`.
 
 5. LIBRARIES & DEPENDENCIES:
    - collections.defaultdict: Dictionary with default float values for fast score accumulation.
-   - re: Regex pattern matching for comparative intent classification.
+   - re: Regex pattern matching for comparative and multi-subject intent classification.
    - typing (Dict, List, Optional, Tuple, Any, Union): Standard type hints.
    - src.common.config: Central configuration instance.
 ================================================================================
@@ -56,9 +53,12 @@ from src.common.config import config
 
 _COMPARATIVE_QUERY_REGEX = re.compile(
     r"\b(?:"
-    r"compare|comparison|difference|differences|versus|vs|both|"
-    r"contrast|contrasting|across|between|each|all\s+(?:candidates|documents|resumes|specs|papers|files|records)|"
-    r"and\s+.*(?:difference|compare|contrast|versus|vs)"
+    r"compare|comparing|comparison|difference|differences|versus|vs\.?|both|"
+    r"contrast|contrasting|contrasted|across|between|each|all\s+(?:candidates|documents|resumes|specs|papers|files|records|sources|models)|"
+    r"trade-offs?|tradeoffs?|distinguish|relative\s+to|differ(?:s|ent|ently)?|"
+    r"while|whereas|better\s+than|worse\s+than|as\s+opposed\s+to|"
+    r"(?:which|who)\s+(?:candidate|one|model|document|system|applicant)\s+is|"
+    r"\b(?:[a-zA-Z0-9_-]+)\s+(?:vs\.?|versus|compared\s+to|contrasted\s+with)\s+(?:[a-zA-Z0-9_-]+)\b"
     r")\b",
     re.IGNORECASE,
 )
@@ -78,6 +78,26 @@ def is_comparative_query(query: Optional[str]) -> bool:
     return bool(_COMPARATIVE_QUERY_REGEX.search(query))
 
 
+def is_comparative_or_multi_entity_query(
+    query: Optional[str],
+    matched_entities: Optional[List[str]] = None,
+) -> bool:
+    """Detect if a query demonstrates comparative or multi-subject intent.
+
+    Args:
+        query: Query string to evaluate.
+        matched_entities: Optional list of identified entities/documents.
+
+    Returns:
+        True if comparative regex matches or if multiple discrete entities are matched.
+    """
+    if matched_entities and len(matched_entities) >= 2:
+        return True
+    if not query:
+        return False
+    return bool(_COMPARATIVE_QUERY_REGEX.search(query))
+
+
 def apply_rrf(
     dense_ranks: List[Tuple[str, int, float]],
     sparse_ranks: List[Tuple[str, int, float]],
@@ -91,7 +111,7 @@ def apply_rrf(
     user_id: Optional[str] = None,
     thread_id: Optional[str] = None,
 ) -> List[Tuple[str, float]]:
-    """Combine dense and sparse ranked lists using Reciprocal Rank Fusion (RRF) with strict diversification quotas.
+    """Combine dense and sparse ranked lists using Reciprocal Rank Fusion (RRF) with anti-starvation diversification.
 
     Formula:
         RRF_Score(d) = sum_{s in systems} (1.0 / (k + rank_s(d)))
@@ -137,9 +157,8 @@ def apply_rrf(
             or getattr(child_chunk_map[item[0]], "user_id", None) is None
             or getattr(child_chunk_map[item[0]], "user_id", None) == user_id
         ]
-    # Note: Do not restrict document chunk retrieval to a specific thread_id
 
-    # Apply strict document diversification if child_chunk_map is provided
+    # Apply strict document diversification and anti-starvation if child_chunk_map is provided
     if child_chunk_map and getattr(config.retrieval, "enable_document_diversification", True):
         matching_docs = {
             getattr(child_chunk_map[cid], "doc_id", None)
@@ -158,7 +177,7 @@ def apply_rrf(
             comparative_intent = (
                 is_comparative
                 if is_comparative is not None
-                else (is_comparative_query(query) if query is not None else True)
+                else (is_comparative_or_multi_entity_query(query) if query is not None else True)
             )
 
             configured_cap = (
@@ -179,14 +198,32 @@ def apply_rrf(
             doc_counts: Dict[str, int] = defaultdict(int)
             remaining: List[Tuple[str, float]] = []
 
-            # 1. Quota-based diversification pass
+            # Anti-Starvation Quota Pass:
+            # For comparative or multi-subject queries, guarantee each matched document has at least
+            # its top-ranked candidate selected first to prevent a single document monopolizing top slots.
+            if comparative_intent:
+                for doc in matching_docs:
+                    for cid, score in sorted_candidates:
+                        d_id = getattr(child_chunk_map[cid], "doc_id", None) if cid in child_chunk_map else None
+                        if d_id == doc and doc_counts[d_id] == 0:
+                            selected.append((cid, score))
+                            doc_counts[d_id] += 1
+                            break
+
+            selected_cids = {c[0] for c in selected}
+
+            # 1. Main Quota-based diversification pass
             for cid, score in sorted_candidates:
+                if cid in selected_cids:
+                    continue
                 doc_id = getattr(child_chunk_map[cid], "doc_id", None) if cid in child_chunk_map else None
                 if doc_id and doc_counts[doc_id] < effective_quota and len(selected) < top_n:
                     selected.append((cid, score))
+                    selected_cids.add(cid)
                     doc_counts[doc_id] += 1
                 elif not doc_id and len(selected) < top_n:
                     selected.append((cid, score))
+                    selected_cids.add(cid)
                 else:
                     remaining.append((cid, score))
 

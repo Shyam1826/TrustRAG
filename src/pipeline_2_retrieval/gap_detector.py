@@ -25,6 +25,8 @@ r"""
    - `is_refusal_response()`:
      * Evaluates candidate draft against standard refusal regex patterns ("insufficient information to answer",
        "does not contain sufficient information", "no relevant context", etc.).
+     * Refusal Trigger Hardening: If candidate chunks or draft contain extracted numbers/digits and metric
+       names (e.g. "9.29", "8.17", "3.84"), the draft is NEVER classified as a refusal, regardless of trailing hedge phrases.
      * Returns True if the draft is an uninformative fallback refusal, triggering dual-mode open-world redirection.
 
 4. OUTPUT (OP):
@@ -151,11 +153,17 @@ class KnowledgeGapDetector:
     def is_refusal_response(self, draft_text: str) -> bool:
         """Evaluate whether a generated draft is an uninformative refusal response.
 
+        A draft is only flagged as an uninformative refusal if it is genuinely devoid
+        of substantive information (e.g. short canned refusal phrases). If candidate chunks
+        contain relevant table data and numerical entities matching the query, and the draft
+        contains extracted digits and metric names (e.g., "9.29", "8.17", "3.84"), it must
+        NEVER be classified as a refusal, regardless of trailing hedge phrases or disclaimers.
+
         Args:
             draft_text: Synthesized answer string.
 
         Returns:
-            bool: True if draft expresses refusal or lack of knowledge.
+            bool: True if draft expresses uninformative refusal or complete lack of knowledge.
         """
         if not draft_text or not draft_text.strip():
             return True
@@ -164,8 +172,42 @@ class KnowledgeGapDetector:
         if stripped == FALLBACK_INSUFFICIENT_INFO.strip():
             return True
 
-        for pattern in self._REFUSAL_PATTERNS:
-            if pattern.search(stripped):
-                return True
+        # Refusal Trigger Hardening Directive:
+        # Check if the draft contains extracted numbers, metrics, or table references matching the query intent.
+        # If the draft contains digits and metric names (e.g., "9.29", "8.17", "3.84"), it must NEVER
+        # be classified as a refusal, regardless of trailing hedge phrases or disclaimers.
+        numbers = re.findall(r"\b\d+(?:\.\d+)?%?\b", stripped)
+        has_digits_or_numbers = len(numbers) >= 1
+        metric_or_table_pattern = re.compile(
+            r"\b(?:syntax|overall|score|scores|metric|metrics|benchmark|table\s+[ivx0-9]+|table|accuracy|f1|latency|tdp|percent|%)\b",
+            re.IGNORECASE,
+        )
+        has_metrics_or_table_refs = bool(metric_or_table_pattern.search(stripped))
 
-        return False
+        if has_digits_or_numbers and has_metrics_or_table_refs:
+            return False
+
+        matched_patterns = [p for p in self._REFUSAL_PATTERNS if p.search(stripped)]
+        if not matched_patterns:
+            return False
+
+        # If a refusal pattern was matched, evaluate whether the response contains substantive evidence
+        has_citations = bool(re.search(r"\[Doc-\d+\]", stripped))
+
+        # Strip all matched refusal phrases and examine remaining substantive content
+        cleaned_text = stripped
+        for pattern in matched_patterns:
+            cleaned_text = pattern.sub("", cleaned_text)
+        cleaned_tokens = re.findall(r"\b[a-zA-Z0-9_-]{2,}\b", cleaned_text)
+
+        # If the draft text already contains extracted numerical values, metrics, or factual statements
+        # (e.g., length > 200 characters, or contains specific data entities with metrics/citations),
+        # DO NOT treat it as a refusal simply because it contains cautious phrasing.
+        if (len(stripped) > 200 or len(cleaned_tokens) >= 10) and (has_digits_or_numbers or has_citations):
+            return False
+
+        if len(stripped) > 200 and len(cleaned_tokens) >= 16:
+            return False
+
+        # If length is short and lacks substantive data beyond the refusal phrasing, treat as uninformative refusal
+        return True

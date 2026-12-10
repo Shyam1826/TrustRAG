@@ -39,11 +39,13 @@
    - Consumed by: `src/pipeline_3_generation/generator.py` and `src/main.py`.
 
 5. LIBRARIES & DEPENDENCIES:
+   - re: Regex pattern extraction.
    - src.common.schemas.RetrievalCandidate: Strict schema for reranked candidates.
    - typing (List, Union): Type annotations.
 ================================================================================
 """
 
+import re
 from typing import List, Union
 from src.common.schemas import RetrievalCandidate
 from src.pipeline_3_generation.compactor import ContextCompactor
@@ -128,9 +130,13 @@ def build_rag_prompt(
         "   - CRITICAL CITATION FIDELITY: You must cite ONLY the specific [Doc-X] whose enclosed text body explicitly contains the stated assertion. Do NOT cite a [Doc-X] block if the specific facts, formulas, or tools are not present within its explicit XML content, even if it shares the same doc_id or section name.\n"
         "   - CRITICAL: You MUST cite sources using standard ASCII square brackets exactly like [Doc-1] or [Doc-2]. NEVER use full-width or Unicode brackets like 【Doc-1】 or [Doc 1].\n"
         "6. (Insufficient Evidence & Fallback):\n"
-        "   - Answer as much of the query as can be directly and affirmatively proven from the provided <context>, citing each assertion with [Doc-X].\n"
-        "   - If a specific sub-question, document, or entity has direct evidence in <context>, report it concisely.\n"
-        f'   - ONLY if the provided <context> contains ZERO relevant information to answer any part of the query, reply EXACTLY with:\n      "{FALLBACK_INSUFFICIENT_INFO}"\n\n'
+        "   - Answer as much of the query as can be directly and affirmatively proven from the provided <context>, including from structured tables and numerical benchmark rows, citing each assertion with [Doc-X].\n"
+        "   - If a specific sub-question, document, entity, or table metric has direct evidence in <context>, report it concisely.\n"
+        f'   - ONLY if the provided <context> contains ZERO relevant information to answer any part of the query, reply EXACTLY with:\n      "{FALLBACK_INSUFFICIENT_INFO}"\n'
+        "7. (Structured Tables & Numerical Benchmark Grounding):\n"
+        "   - Structured Markdown tables, benchmark scores, metrics, and formatted tabular rows inside <document id=\"Doc-X\"> tags represent valid, factual primary evidence.\n"
+        "   - You MUST extract requested numerical scores, metrics, percentages, and benchmark values directly from available table rows and column entries instead of generating a disclaimer or refusing to answer.\n"
+        "   - Do NOT treat tabular data as missing or insufficient—extract the exact values verbatim from the table cells and cite the parent [Doc-X].\n\n"
         "<context>\n"
         f"{joined_context}\n"
         "</context>\n\n"
@@ -167,8 +173,10 @@ def build_correction_prompt(
         current_char_count = 0
         for idx, candidate in enumerate(compacted_candidates, start=1):
             clean_text = candidate.text.strip()
+            doc_id_match = re.search(r"\[Doc-(\d+)\]", clean_text)
+            doc_id_str = f"Doc-{doc_id_match.group(1)}" if doc_id_match else f"Doc-{idx}"
             doc_xml = (
-                f'  <document id="Doc-{idx}" doc_id="{candidate.doc_id}" page="{candidate.page_number}">\n'
+                f'  <document id="{doc_id_str}" doc_id="{candidate.doc_id}" page="{candidate.page_number}">\n'
                 f"    {clean_text}\n"
                 f"  </document>"
             )
@@ -197,7 +205,9 @@ def build_correction_prompt(
         "4. (ASCII Inline Citations & Critical Citation Fidelity):\n"
         "   - Every asserted fact must have an inline citation tag (e.g. [Doc-1]).\n"
         "   - CRITICAL CITATION FIDELITY: You must cite ONLY the specific [Doc-X] whose enclosed text body explicitly contains the stated assertion. Do NOT cite a [Doc-X] block if the specific facts, formulas, or tools are not present within its explicit XML content, even if it shares the same doc_id or section name.\n"
-        f'5. (Insufficient Evidence): ONLY if after removing the ungrounded assertions ZERO verifiable information remains, reply EXACTLY with:\n   "{FALLBACK_INSUFFICIENT_INFO}"\n\n'
+        "5. (Structured Tables & Numerical Benchmark Grounding):\n"
+        "   - Markdown tables and numeric benchmarks inside <context> represent valid factual evidence; extract values directly from table cells rather than refusing.\n"
+        f'6. (Insufficient Evidence): ONLY if after removing the ungrounded assertions ZERO verifiable information remains, reply EXACTLY with:\n   "{FALLBACK_INSUFFICIENT_INFO}"\n\n'
         "<context>\n"
         f"{joined_context}\n"
         "</context>\n\n"

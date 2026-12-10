@@ -5,25 +5,28 @@ r"""
    - Role: In-memory relational database and tabular schema catalog for TrustRAG.
    - Purpose: Manages an in-process DuckDB instance for deterministic SQL execution
      across structured CSV, TSV, and Excel workbook sheets. Registers tables with
-     sanitized identifiers, reflects column schemas and data types, and executes
-     relational filters under zero-hardcoding principles.
+     sanitized identifiers, reflects column schemas and data types, and validates
+     table quality with dynamic relational sanity gates under zero-hardcoding principles.
 
 2. INPUT (IP):
    - file_path (Path | str): Path to CSV, TSV, or Excel file.
    - doc_id (str): Document identifier.
    - sql (str): Relational SQL query string to execute.
+   - df (pd.DataFrame): In-memory DataFrame candidates.
 
 3. PROCESS UNDER THE HOOD:
    - Manages an in-process DuckDB connection (`duckdb.connect(database=":memory:")`).
+   - Dynamic Tabular Ingestion Gate (`is_valid_relational_dataframe`):
+     * Requires at least 2 distinct columns (`len(df.columns) >= 2`) AND at least 2 rows (`len(df) >= 2`).
+     * Rejects single-column tables, degenerate extractions, and fused text runs containing
+       excessive underscores or missing delimiters, preserving them as narrative text.
    - Identifier Sanitization:
      * Removes non-alphanumeric characters (except underscores).
      * Replaces slashes, hyphens, and spaces with underscores.
      * Ensures table name starts with a letter (prefixes with `t_` if digit).
    - Ingestion:
-     * CSV/TSV: Executes `CREATE OR REPLACE TABLE {table_name} AS SELECT * FROM read_csv_auto('{path}', header=True)`.
-       Falls back to pandas loading if needed.
-     * Excel: Parses each sheet via pandas into a DataFrame, registers it into DuckDB, and saves as
-       `{table_name}_{sheet_name}` (and `{table_name}` if single sheet).
+     * CSV/TSV: Validates via `is_valid_relational_dataframe`, normalizes headers, and creates table.
+     * Excel: Parses each sheet via pandas into a DataFrame, validates schema sanity, and registers valid sheets.
      * Records metadata: table names, column names, column types, row counts, and source doc_id mappings.
    - Schema Reflection & Query Execution:
      * `get_table_schemas() -> Dict[str, List[str]]`: Returns `{table_name: [columns]}`.
@@ -36,7 +39,7 @@ r"""
 
 5. LIBRARIES & DEPENDENCIES:
    - duckdb: In-process SQL OLAP query engine.
-   - pandas: Tabular file loading for Excel workbooks.
+   - pandas: Tabular file loading and DataFrame validation.
    - pathlib.Path, re, typing (Dict, List, Optional, Any, Union).
 ================================================================================
 """
@@ -116,6 +119,54 @@ class TabularStore:
             clean_cols.append(final_name)
         return clean_cols
 
+    @staticmethod
+    def is_valid_relational_dataframe(df: Any) -> bool:
+        """Validate DataFrame quality before registering into DuckDB.
+
+        Rejects degenerate extractions:
+        - Requires at least 2 distinct columns (len(df.columns) >= 2) AND at least 2 rows (len(df) >= 2).
+        - Rejects DataFrames where single columns contain excessive underscores or merged abbreviations
+          indicative of flattened text runs without proper delimiters, preserving them as narrative text.
+
+        Args:
+            df: DataFrame to validate.
+
+        Returns:
+            True if DataFrame passes relational quality gates, False otherwise.
+        """
+        import pandas as pd
+
+        if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+            return False
+
+        # Require at least 2 rows and at least 2 columns
+        if len(df) < 2 or len(df.columns) < 2:
+            return False
+
+        # Require at least 2 distinct non-empty column names
+        distinct_cols = set(str(c).strip() for c in df.columns if str(c).strip())
+        if len(distinct_cols) < 2:
+            return False
+
+        # Check for degenerate flattened text runs: excessive underscores or unparsed layout strings
+        for col in df.columns:
+            col_str = str(col).strip()
+            # If header itself has excessive underscores or exceeds typical column name length
+            if col_str.count("_") >= 6 or len(col_str) > 80:
+                return False
+
+            # Inspect sample cell contents for flattened text runs without delimiters
+            try:
+                sample_series = df[col].dropna().astype(str).head(10)
+                for val in sample_series:
+                    v = val.strip()
+                    if len(v) > 100 and v.count("_") >= 8:
+                        return False
+            except Exception:
+                pass
+
+        return True
+
     def register_table_from_file(
         self,
         file_path: Union[str, Path],
@@ -155,23 +206,33 @@ class TabularStore:
                 # Load CSV via pandas to normalize headers and handle up to 100+ columns seamlessly
                 df = pd.read_csv(str(path), sep=sep)
                 df = df.dropna(how="all").dropna(axis=1, how="all")
-                if not df.empty:
-                    df.columns = self.normalize_column_headers(df.columns)
-                    temp_name = f"_temp_df_{base_table_name}"
-                    self.con.register(temp_name, df)
-                    self.con.execute(f"CREATE OR REPLACE TABLE {base_table_name} AS SELECT * FROM {temp_name}")
-                    self.con.unregister(temp_name)
-                    self._record_table_metadata(base_table_name, doc_id, source_type="tabular_csv", sheet_name=None, user_id=user_id, thread_id=thread_id)
-                    registered_tables.append(base_table_name)
-            except Exception as e:
-                # Fallback via native DuckDB CSV loader
-                quoted_path = str(path.resolve()).replace("'", "''")
-                self.con.execute(
-                    f"CREATE OR REPLACE TABLE {base_table_name} AS "
-                    f"SELECT * FROM read_csv_auto('{quoted_path}', header=True)"
-                )
+                if not self.is_valid_relational_dataframe(df):
+                    print(f"[TabularStore] Skipped non-relational or degenerate tabular extraction for doc '{doc_id}'")
+                    return []
+                df.columns = self.normalize_column_headers(df.columns)
+                temp_name = f"_temp_df_{base_table_name}"
+                self.con.register(temp_name, df)
+                self.con.execute(f"CREATE OR REPLACE TABLE {base_table_name} AS SELECT * FROM {temp_name}")
+                self.con.unregister(temp_name)
                 self._record_table_metadata(base_table_name, doc_id, source_type="tabular_csv", sheet_name=None, user_id=user_id, thread_id=thread_id)
                 registered_tables.append(base_table_name)
+            except Exception as e:
+                # Fallback via native DuckDB CSV loader
+                try:
+                    quoted_path = str(path.resolve()).replace("'", "''")
+                    self.con.execute(
+                        f"CREATE OR REPLACE TABLE {base_table_name} AS "
+                        f"SELECT * FROM read_csv_auto('{quoted_path}', header=True)"
+                    )
+                    cols_info = self.con.execute(f"DESCRIBE {base_table_name}").fetchall()
+                    row_cnt = self.con.execute(f"SELECT COUNT(*) FROM {base_table_name}").fetchone()[0]
+                    if len(cols_info) < 2 or row_cnt < 2:
+                        self.con.execute(f"DROP TABLE IF EXISTS {base_table_name}")
+                        return []
+                    self._record_table_metadata(base_table_name, doc_id, source_type="tabular_csv", sheet_name=None, user_id=user_id, thread_id=thread_id)
+                    registered_tables.append(base_table_name)
+                except Exception:
+                    pass
 
         elif ext in (".xlsx", ".xls"):
             import pandas as pd
@@ -183,7 +244,7 @@ class TabularStore:
                 df = excel_file.parse(sheet_name)
                 # Discard completely empty rows/columns
                 df = df.dropna(how="all").dropna(axis=1, how="all")
-                if df.empty:
+                if not self.is_valid_relational_dataframe(df):
                     continue
 
                 # Normalize column headers with underscore substitutions and trailing space removal
@@ -251,6 +312,10 @@ class TabularStore:
         """
         import pandas as pd
         if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+            return ""
+
+        if not self.is_valid_relational_dataframe(df):
+            print(f"[TabularStore] Skipped registering non-relational or degenerate table '{table_name}' for doc '{doc_id}'")
             return ""
 
         clean_table_name = self.sanitize_identifier(table_name)

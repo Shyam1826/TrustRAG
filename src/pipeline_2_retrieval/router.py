@@ -30,6 +30,8 @@ r"""
         words in the query and document path components (threshold >= 0.70).
      5. Broad / Across-All Override: Resolves queries with broad multi-document synthesis
         framing to global retrieval (`None`).
+     6. Comparative Explicit Scope Preservation: For comparative queries, retains single-document
+        scope if query contains an explicit structural anchor (e.g. Table, Figure, Section, or doc prefix).
 
 4. OUTPUT (OP):
    - tuple[Optional[Union[str, list[str]]], list[str]]:
@@ -298,11 +300,21 @@ class ScopeRouter:
         # Comparative Intent Handling:
         # If the query is comparative across multiple domains/entities, only lock scope if
         # multiple discrete documents are identified; if only 1 document is detected, fall back to None
-        # to ensure global balanced multi-source retrieval across all candidates.
+        # unless the query has an explicit structural or document anchor (e.g. "Table IV in Sigma-Hunter", "in doc X").
         from src.pipeline_2_retrieval.fusion import is_comparative_query
         if is_comparative_query(query):
             if len(matched_docs) > 1:
                 return list(matched_docs.keys()), unique_tokens
+
+            # Check if query contains an explicit structural or document anchor
+            has_explicit_doc_scope = bool(
+                re.search(r"\b(?:table|figure|exhibit|chart|section|appendix)\b", query_lower)
+            ) or bool(
+                re.search(r"\b(?:according\s+to|in|inside|under|from)\s+(?:the\s+)?([a-zA-Z0-9_\-]+)\b", query_lower)
+            )
+            if len(matched_docs) == 1 and has_explicit_doc_scope:
+                return next(iter(matched_docs.keys())), unique_tokens
+
             return None, []
 
         if len(matched_docs) == 1:

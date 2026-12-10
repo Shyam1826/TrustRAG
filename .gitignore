@@ -8,12 +8,19 @@ __pycache__/
 .pytest_cache/
 scratch/
 
+# Frontend dependencies & build artifacts
+node_modules/
+frontend/node_modules/
+frontend/dist/
+
 # Environment secrets
 .env
 *.env
 
-# Local vector database, state, and runtime caches
+# Local databases, vector stores, state, and runtime caches
 data/qdrant_db/
+data/trustrag.db
+data/processed/ingestion_manifest.json
 data/ingestion_manifest.json
 
 # All raw data files across any nested subfolder

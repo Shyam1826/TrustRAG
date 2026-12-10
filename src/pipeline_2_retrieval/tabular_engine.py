@@ -7,6 +7,8 @@ r"""
      (CSV, TSV, Excel), constructs safe, syntax-valid DuckDB SQL queries under zero-hardcoding
      principles, executes them with safety limits, and serializes output rows into standard
      RetrievalCandidate objects consumable by generation and verification pipelines.
+     Tightens intent classification to reserve SQL execution strictly for quantitative/relational
+     queries and avoids misrouting general descriptive or architectural inquiries.
 
 2. INPUT (IP):
    - query (str): Natural language search query or decomposed sub-query.
@@ -14,10 +16,12 @@ r"""
    - generator (Optional[BaseGenerator]): Optional LLM generator for schema-aware SQL synthesis.
 
 3. PROCESS UNDER THE HOOD:
-   - Relational Query Detection (`is_tabular_query`):
-     * Checks if query references any registered table name / stem in the catalog.
-     * Identifies relational/boolean query markers (`where`, `is '...'`, `equals`, `count`,
-       `sum`, `filter`, `having both`, `>`, `<`, `!=`, `clauses where`, `rows where`, boolean flags).
+   - Dynamic Quantitative Intent Routing (`is_tabular_query`):
+     * Requires quantitative aggregation (count, sum, average, min, max, total), numerical ordering
+       (highest, lowest, greater/less than), or explicit tabular filtering (filter by, rows where).
+     * Disqualifies general descriptive/architectural queries (explain, describe, summarize, overview of,
+       architecture of, how does, what is) unless explicit quantitative aggregations are present.
+     * Identifies and reflects target table names dynamically from the catalog.
    - Schema-Aware SQL Generation (`generate_sql`):
      * Reflects the target table's columns and data types dynamically.
      * Tier 1 (LLM-Assisted Synthesis): When an external LLM is available, formats schema context
@@ -56,13 +60,26 @@ from src.pipeline_1_ingestion.tabular_store import TabularStore
 class TabularQueryEngine:
     """Detects relational tabular queries, synthesizes schema-aware SQL, and emits RetrievalCandidates."""
 
-    _RELATIONAL_MARKERS = [
-        re.compile(r"\b(?:where|whose|having|with\s+both|having\s+both)\b", re.IGNORECASE),
-        re.compile(r"\b(?:is|equals|=|equal\s+to|is\s+not|!=)\s+['\"]?(?:yes|no|true|false|[a-zA-Z0-9_.-]+)['\"]?", re.IGNORECASE),
-        re.compile(r"\b(?:filter(?:ed)?\s+by|rows?\s+where|clauses?\s+where|records?\s+where)\b", re.IGNORECASE),
-        re.compile(r"\b(?:count|sum|average|avg|minimum|min|maximum|max|total)\s+(?:of|for|across)?\b", re.IGNORECASE),
-        re.compile(r"\b(?:greater\s+than|less\s+than|above|below|at\s+least|at\s+most|[><]=?)\s+[0-9.]+", re.IGNORECASE),
+    _QUANTITATIVE_INTENT_MARKERS = [
+        # Aggregation operators & arithmetic
+        re.compile(r"\b(?:count|sum|average|avg|minimum|min|maximum|max|total|median|aggregate|calculate)\b", re.IGNORECASE),
+        re.compile(r"\b(?:how\s+many|number\s+of|total\s+number\s+of|amount\s+of)\b", re.IGNORECASE),
+        # Numerical comparisons & ordering / ranking
+        re.compile(r"\b(?:highest|lowest|top\s+\d+|bottom\s+\d+|rank(?:ed)?|greater\s+than|less\s+than|more\s+than|fewer\s+than|above|below|at\s+least|at\s+most|[><]=?\s*[0-9.]+)\b", re.IGNORECASE),
+        # Explicit tabular syntax / filtering
+        re.compile(r"\b(?:filter(?:ed)?|rows?\s+where|clauses?\s+where|records?\s+where|entries?\s+where)\b", re.IGNORECASE),
+        re.compile(r"\b(?:in\s+the\s+table|from\s+the\s+table|in\s+the\s+sheet|spreadsheet|csv\s+table|tsv\s+table)\b", re.IGNORECASE),
+        re.compile(r"\b(?:where|whose|by|with)\s+[a-zA-Z0-9_]+\s*(?:is|=|equals|!=|>|<)\s*['\"]?[a-zA-Z0-9_.-]+['\"]?", re.IGNORECASE),
+        re.compile(r"\b[a-zA-Z0-9_]+\s*(?:=|!=|>|<)\s*['\"]?[a-zA-Z0-9_.-]+['\"]?", re.IGNORECASE),
+        re.compile(r"\b(?:having\s+both|with\s+both)\s+[a-zA-Z0-9_]+", re.IGNORECASE),
     ]
+
+    _RELATIONAL_MARKERS = _QUANTITATIVE_INTENT_MARKERS
+
+    _DESCRIPTIVE_DISQUALIFIERS = re.compile(
+        r"^(?:explain|describe|summarize|overview\s+of|architecture\s+of|how\s+does|what\s+is|what\s+are|why\s+does|walk\s+through)\b",
+        re.IGNORECASE,
+    )
 
     _MUTATING_KEYWORDS_REGEX = re.compile(
         r"\b(?:DROP|DELETE|UPDATE|INSERT|ALTER|ATTACH|DETACH|COPY|PRAGMA|EXECUTE|CREATE)\b",
@@ -82,6 +99,8 @@ class TabularQueryEngine:
         """
         self.tabular_store = tabular_store
         self.generator = generator
+        self.last_sql: Optional[str] = None
+        self.last_rows: List[Dict[str, Any]] = []
 
     def is_tabular_query(
         self,
@@ -97,7 +116,7 @@ class TabularQueryEngine:
             thread_id: Optional tenant thread_id.
 
         Returns:
-            True if query targets a registered table and contains relational filtering markers.
+            True if query demonstrates quantitative or relational filtering intent and targets a registered table.
         """
         if not query or not query.strip():
             return False
@@ -106,23 +125,22 @@ class TabularQueryEngine:
         if not table_names:
             return False
 
+        # Disqualify general descriptive or architectural inquiries unless an explicit quantitative aggregation is present
+        has_quantitative = any(pat.search(query) for pat in self._QUANTITATIVE_INTENT_MARKERS)
+        is_descriptive = bool(self._DESCRIPTIVE_DISQUALIFIERS.search(query.strip()))
+
+        if is_descriptive and not has_quantitative:
+            return False
+
+        # Only route to DuckDB SQL when query demonstrates quantitative or relational filtering intent
+        if not has_quantitative:
+            return False
+
         target_table = self.detect_target_table(query, user_id=user_id, thread_id=thread_id)
         if not target_table:
             return False
 
-        has_relational_marker = any(pat.search(query) for pat in self._RELATIONAL_MARKERS)
-        if has_relational_marker:
-            return True
-
-        # Check if table is explicitly named and query mentions columns
-        schemas = self.tabular_store.get_table_schemas(user_id=user_id, thread_id=thread_id)
-        cols = schemas.get(target_table, [])
-        q_words = set(re.findall(r"[a-zA-Z0-9]+", query.lower()))
-        col_tokens = {t for c in cols for t in re.findall(r"[a-zA-Z0-9]+", c.lower()) if len(t) >= 3}
-        if len(q_words & col_tokens) >= 2:
-            return True
-
-        return False
+        return True
 
     def detect_target_table(
         self,
@@ -185,7 +203,7 @@ class TabularQueryEngine:
             return best_table
 
         # 3. If query contains relational markers AND columns of a single table match:
-        has_relational_marker = any(pat.search(query) for pat in self._RELATIONAL_MARKERS)
+        has_relational_marker = any(pat.search(query) for pat in self._QUANTITATIVE_INTENT_MARKERS)
         if has_relational_marker and len(schemas) == 1:
             tbl = next(iter(schemas.keys()))
             cols = schemas[tbl]
@@ -559,12 +577,16 @@ class TabularQueryEngine:
         """
         table_name = self.detect_target_table(query, user_id=user_id, thread_id=thread_id)
         if not table_name:
+            self.last_sql = None
+            self.last_rows = []
             return []
 
         sql = self.generate_sql(query, target_table=table_name, user_id=user_id, thread_id=thread_id)
+        self.last_sql = sql
         print(f"[TabularEngine] Executing generated DuckDB SQL on '{table_name}':\n{sql}")
 
         rows = self.execute_safe(sql, user_id=user_id, thread_id=thread_id)
+        self.last_rows = rows
         print(f"[TabularEngine] Query returned {len(rows)} row(s).")
 
         doc_id = self.tabular_store.get_doc_for_table(table_name, user_id=user_id, thread_id=thread_id) or table_name

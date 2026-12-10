@@ -392,13 +392,39 @@ class MockGenerator(BaseGenerator):
             if lines:
                 return deduplicate_sentences("\n".join(lines[:5]))
 
-        # Dynamic narrative multi-attribute query extraction from context documents
+        # Dynamic narrative and markdown table multi-attribute query extraction from context documents
         docs = re.findall(
             r'<document id="(?P<doc_id>Doc-\d+)"[^>]*>\s*(?P<doc_text>.*?)\s*</document>',
             prompt,
             re.DOTALL,
         )
         if docs:
+            # Check for Markdown tables first
+            for doc_handle, doc_text in docs:
+                clean_text = doc_text.strip()
+                table_lines = [
+                    line.strip()
+                    for line in clean_text.splitlines()
+                    if line.strip().startswith("|") and line.strip().endswith("|")
+                ]
+                if len(table_lines) >= 2:
+                    header_cols = [c.strip() for c in table_lines[0].strip("|").split("|")]
+                    data_rows = [
+                        line
+                        for line in table_lines[1:]
+                        if not re.match(r"^\|?\s*[-:\s|]+\s*\|?$", line)
+                    ]
+                    table_bullets = []
+                    for row_line in data_rows:
+                        row_cells = [c.strip() for c in row_line.strip("|").split("|")]
+                        if len(row_cells) >= 2:
+                            entity = row_cells[0]
+                            for c_idx in range(1, min(len(header_cols), len(row_cells))):
+                                col_name = header_cols[c_idx]
+                                val = row_cells[c_idx]
+                                table_bullets.append(f"The {col_name} of {entity} is {val} [{doc_handle}].")
+                    if table_bullets:
+                        return deduplicate_sentences("\n".join(table_bullets[:4]))
             q_match = re.search(r"User Question:\s*(.*?)(?:\n\n|\Z)", prompt, re.DOTALL)
             q_words = set(re.findall(r"\b[a-zA-Z0-9_]{3,}\b", q_match.group(1).lower())) if q_match else set()
 

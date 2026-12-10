@@ -2,36 +2,44 @@ r"""
 ================================================================================
 1. PURPOSE & ROLE:
    - Module: src/pipeline_3_generation/compactor.py
-   - Role: Adaptive Context Compaction engine for TrustRAG.
+   - Role: Query-Aware Adaptive Context Compaction engine for TrustRAG.
    - Purpose: Minimizes prompt token payloads and eliminates non-informative boilerplate
      by dynamically compacting narrative text candidates to target sentence spans and
-     their immediate bounding contexts (1 preceding, 1 succeeding sentence). Retains
-     tabular key-value candidates verbatim and enforces a hard context ceiling to
-     prevent provider rate-limiting (ITPM/TPM) and reduce generation latency.
+     their immediate bounding contexts. Enforces a strict, configurable token ceiling
+     (1,500 - 2,000 tokens) while preserving exact coordinate breadcrumbs (`[Doc-k]`,
+     `[Section: ...]`), preventing upstream LLM rate-limit stalls (TPM throttling).
 
 2. INPUT (IP):
-   - query (str): Natural language query used to locate salient concept spans.
+   - query (str): Natural language query used to score salient sentence spans.
    - candidates (list[RetrievalCandidate]): Candidate retrieval models from Pipeline 2.
-   - max_total_chars (int): Hard safety ceiling on aggregate context characters (default 4000).
+   - max_total_chars (int): Hard safety ceiling on aggregate context characters.
+   - max_token_budget (int): Configurable token budget ceiling (default 1800 tokens).
 
 3. PROCESS UNDER THE HOOD:
    - Tabular Candidate Bypass:
-     * Checks if candidate represents structured tabular data (`[Section: Table: ...]` or
-       `match_type="tabular_sql"`). If so, preserves row key-value text verbatim.
-   - Narrative Sentence Compaction:
-     * Preserves section breadcrumbs (`[Section: ...]`) while isolating narrative body text.
-     * Segments body text into sentence boundaries using syntactic boundary regex.
-     * Extracts significant non-stop query terms (length >= 3).
-     * Identifies sentence indices matching query terms and expands by ±1 bounding sentence.
-     * Merges contiguous/overlapping sentence intervals.
-     * Falls back to head sentences if no lexical overlap exists for semantic dense matches.
-   - Aggregated Context Bounding:
-     * Truncates context candidates once total character count reaches `max_total_chars`
-       while guaranteeing at least top candidates are included.
+     * Retains structured tabular candidates (`[Section: Table: ...]` or `match_type="tabular_sql"`)
+       verbatim to prevent disrupting structured key-value alignment.
+   - Contiguous Markdown Table Block Preservation:
+     * Detects contiguous Markdown table blocks (`| ... |`) prior to sentence boundary splitting.
+     * Treats each full Markdown table as an un-splittable atomic segment preserving header rows,
+       delimiters, and data rows intact so table structure is never decoupled.
+     * Retains the complete table block whenever any row exhibits query term overlap.
+   - Query-Aware Dynamic Sentence-Window Extraction:
+     * Extracts all coordinate breadcrumbs (`[Doc-k]`, `[Section: ...]`) as an invariant prefix.
+     * Segments non-table body text into sentence boundaries using syntactic boundary regex.
+     * Extracts significant non-stop query tokens (length >= 3).
+     * Scores each sentence by query token overlap and density.
+     * Expands top-scoring matches by ±1 bounding sentence and merges overlapping intervals.
+     * Preserves exact coordinate breadcrumbs at the head of every compacted passage.
+   - Adaptive Token Budget Bounding:
+     * Approximates token counts dynamically using BPE/word estimators.
+     * Enforces aggregate token budget ceilings (1,500 - 2,000 tokens) across all passages.
+     * Employs tight-window compaction on boundary candidates to preserve evidence without
+       dropping citations or exceeding provider TPM limits.
 
 4. OUTPUT (OP):
    - List[RetrievalCandidate]: Compacted retrieval candidates ready for prompt serialization.
-   - Consumed by: `src/pipeline_3_generation/prompt.py`.
+   - Consumed by: `src/pipeline_3_generation/compaction.py`, `src/pipeline_3_generation/prompt.py`.
 
 5. LIBRARIES & DEPENDENCIES:
    - re: Regex boundary splitting and token extraction.
@@ -43,28 +51,42 @@ r"""
 """
 
 import re
-from typing import List, Optional, Set
+from typing import List, Optional, Set, Tuple
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
 
 from src.common.config import config
 from src.common.schemas import RetrievalCandidate
 
 DEFAULT_MAX_COMPACT_CHARS = 4000
+DEFAULT_MAX_TOKEN_BUDGET = 1800
 
 
 class ContextCompactor:
     """Dynamically compacts retrieval candidates to targeted sentence spans and bounding context."""
 
+    _MARKDOWN_TABLE_BLOCK_REGEX = re.compile(
+        r"(?:^[ \t]*\|.*\|[ \t]*(?:\r?\n|$)){2,}",
+        re.MULTILINE,
+    )
     _SENTENCE_BOUNDARY_REGEX = re.compile(
         r"(?<=[.!?])\s+(?=[A-Z0-9\"'•\-])|\n+",
         re.MULTILINE,
     )
-    _SECTION_PREFIX_REGEX = re.compile(r"^(\[[^\]]+\])\s*(.*)$", re.DOTALL)
+    _BREADCRUMB_PREFIX_REGEX = re.compile(r"^((?:\[[^\]]+\]\s*)+)(.*)$", re.DOTALL)
 
     def __init__(self, custom_stop_words: Optional[Set[str]] = None) -> None:
         """Initialize compactor with stop words configuration."""
         configured_stops = set(config.retrieval.custom_stop_words) if hasattr(config, "retrieval") else set()
         self.stop_words: Set[str] = ENGLISH_STOP_WORDS | configured_stops | (custom_stop_words or set())
+
+    @staticmethod
+    def estimate_tokens(text: str) -> int:
+        """Approximate token count for a text string using standard sub-word heuristics."""
+        if not text:
+            return 0
+        words = len(text.split())
+        chars_est = int(len(text) / 3.8)
+        return max(words, chars_est)
 
     def _extract_query_tokens(self, query: str) -> Set[str]:
         """Extract significant lowercase alphanumeric query tokens."""
@@ -73,15 +95,21 @@ class ContextCompactor:
         tokens = re.findall(r"[a-zA-Z0-9_-]+", query.lower())
         return {t for t in tokens if len(t) >= 3 and t not in self.stop_words}
 
-    def compact_candidate(self, query: str, candidate: RetrievalCandidate) -> RetrievalCandidate:
-        """Compact a single retrieval candidate's text while preserving metadata.
+    def compact_candidate(
+        self,
+        query: str,
+        candidate: RetrievalCandidate,
+        tight: bool = False,
+    ) -> RetrievalCandidate:
+        """Compact a single retrieval candidate's text while strictly preserving coordinate breadcrumbs and Markdown tables.
 
         Args:
             query: Target query string.
             candidate: Candidate model to compact.
+            tight: If True, uses a tighter window to fit within strict token budgets.
 
         Returns:
-            New or modified RetrievalCandidate with compacted text.
+            New or modified RetrievalCandidate with compacted text, preserved breadcrumbs, and intact tables.
         """
         raw_text = candidate.text.strip() if candidate.text else ""
 
@@ -93,66 +121,127 @@ class ContextCompactor:
         ):
             return candidate
 
-        # 2. Skip compaction if candidate is already short (<= 350 chars)
-        if len(raw_text) <= 350:
+        # 2. Skip compaction if candidate is already short (<= 350 chars) and not tight
+        if len(raw_text) <= 350 and not tight:
             return candidate
 
-        # 3. Separate section prefix if present
+        # 3. Separate coordinate breadcrumb prefix (e.g. [Doc-1], [Section: ...]) if present
         prefix = ""
         body = raw_text
-        prefix_match = self._SECTION_PREFIX_REGEX.match(raw_text)
+        prefix_match = self._BREADCRUMB_PREFIX_REGEX.match(raw_text)
         if prefix_match:
             prefix = prefix_match.group(1).strip()
             body = prefix_match.group(2).strip()
 
-        # 4. Segment into sentences
-        sentences = [s.strip() for s in self._SENTENCE_BOUNDARY_REGEX.split(body) if s.strip()]
-        if len(sentences) <= 2:
+        # 4. Detect contiguous Markdown table blocks before sentence splitting
+        table_matches = list(self._MARKDOWN_TABLE_BLOCK_REGEX.finditer(body))
+        segments: List[Tuple[str, bool]] = []  # (segment_text, is_table)
+
+        if table_matches:
+            last_end = 0
+            for tm in table_matches:
+                start, end = tm.span()
+                if start > last_end:
+                    narrative_slice = body[last_end:start].strip()
+                    if narrative_slice:
+                        for s in self._SENTENCE_BOUNDARY_REGEX.split(narrative_slice):
+                            s_clean = s.strip()
+                            if s_clean:
+                                segments.append((s_clean, False))
+                table_clean = tm.group(0).strip()
+                if table_clean:
+                    segments.append((table_clean, True))
+                last_end = end
+
+            if last_end < len(body):
+                narrative_slice = body[last_end:].strip()
+                if narrative_slice:
+                    for s in self._SENTENCE_BOUNDARY_REGEX.split(narrative_slice):
+                        s_clean = s.strip()
+                        if s_clean:
+                            segments.append((s_clean, False))
+        else:
+            for s in self._SENTENCE_BOUNDARY_REGEX.split(body):
+                s_clean = s.strip()
+                if s_clean:
+                    segments.append((s_clean, False))
+
+        if not segments:
             return candidate
 
-        # 5. Locate matching sentence spans
+        # If candidate consists solely of 1-2 short sentences and not tight, preserve verbatim
+        if len(segments) <= 2 and not tight and not any(is_t for _, is_t in segments):
+            return candidate
+
+        # 5. Score segments based on query token overlap
         query_tokens = self._extract_query_tokens(query)
-        scored_matches: List[Tuple[int, int]] = []  # (overlap_count, sentence_index)
+        scored_matches: List[Tuple[float, int, bool]] = []
 
-        for idx, sent in enumerate(sentences):
-            s_tokens = {t.lower() for t in re.findall(r"[a-zA-Z0-9_-]+", sent)}
-            overlap = len(s_tokens & query_tokens)
-            if overlap > 0:
-                scored_matches.append((overlap, idx))
+        for idx, (seg_text, is_table) in enumerate(segments):
+            seg_tokens = {t.lower() for t in re.findall(r"[a-zA-Z0-9_-]+", seg_text)}
+            overlap = seg_tokens & query_tokens
+            if overlap:
+                if is_table:
+                    # Give table matches high priority so the table block is selected if any row has overlap
+                    score = float(len(overlap)) * 3.0 + 10.0
+                else:
+                    score = float(len(overlap)) + (float(len(overlap)) / (len(seg_tokens) + 1.0))
+                scored_matches.append((score, idx, is_table))
 
-        # 6. Expand by 1 preceding and 1 succeeding sentence
+        # 6. Extract dynamic window while treating Markdown tables as un-splittable atomic units
         if scored_matches:
-            # If many sentences match, prioritize top 4 by query token overlap
-            if len(scored_matches) > 4:
-                top_matches = sorted(scored_matches, key=lambda x: x[0], reverse=True)[:4]
-                target_indices = {m[1] for m in top_matches}
-            else:
-                target_indices = {m[1] for m in scored_matches}
-
             selected_indices: Set[int] = set()
-            for m_idx in target_indices:
-                start = max(0, m_idx - 1)
-                end = min(len(sentences) - 1, m_idx + 1)
-                for i in range(start, end + 1):
-                    selected_indices.add(i)
 
-            compacted_body = " ".join(sentences[i] for i in sorted(selected_indices))
+            # Retain any table block that has term overlap
+            for _, idx, is_table in scored_matches:
+                if is_table:
+                    selected_indices.add(idx)
+
+            # Select top-scoring narrative sentences
+            narrative_matches = [m for m in scored_matches if not m[2]]
+            if narrative_matches:
+                narrative_matches.sort(key=lambda x: x[0], reverse=True)
+                max_match_count = 1 if tight else min(4, len(narrative_matches))
+                top_narrative = narrative_matches[:max_match_count]
+                for _, m_idx, _ in top_narrative:
+                    selected_indices.add(m_idx)
+                    if not tight:
+                        if m_idx - 1 >= 0 and not segments[m_idx - 1][1]:
+                            selected_indices.add(m_idx - 1)
+                        if m_idx + 1 < len(segments) and not segments[m_idx + 1][1]:
+                            selected_indices.add(m_idx + 1)
+
+            # Assemble compacted body preserving table formatting
+            body_parts: List[str] = []
+            for i in sorted(selected_indices):
+                seg_text, is_table = segments[i]
+                if is_table:
+                    body_parts.append(f"\n\n{seg_text}\n\n")
+                else:
+                    body_parts.append(seg_text)
+            compacted_body = " ".join(body_parts)
+            compacted_body = re.sub(r"[ \t]+", " ", compacted_body)
+            compacted_body = re.sub(r"\n{3,}", "\n\n", compacted_body).strip()
         else:
-            # Fallback for purely semantic dense matches without lexical overlap:
-            # Retain leading sentences up to ~450 characters
+            # Fallback for purely dense semantic match without lexical overlap
+            ceiling = 250 if tight else 450
             accumulated: List[str] = []
             curr_len = 0
-            for sent in sentences:
-                accumulated.append(sent)
-                curr_len += len(sent)
-                if curr_len >= 450:
+            for seg_text, is_table in segments:
+                if is_table:
+                    accumulated.append(f"\n\n{seg_text}\n\n")
+                else:
+                    accumulated.append(seg_text)
+                curr_len += len(seg_text)
+                if curr_len >= ceiling:
                     break
             compacted_body = " ".join(accumulated)
+            compacted_body = re.sub(r"[ \t]+", " ", compacted_body)
+            compacted_body = re.sub(r"\n{3,}", "\n\n", compacted_body).strip()
 
-        # Re-attach section prefix if present
-        compacted_text = f"{prefix} {compacted_body}".strip() if prefix else compacted_body
+        # Re-attach coordinate breadcrumb prefix if present
+        compacted_text = f"{prefix}\n{compacted_body}".strip() if prefix else compacted_body
 
-        # Return a copy of candidate with compacted text
         return candidate.model_copy(update={"text": compacted_text})
 
     def compact_contexts(
@@ -160,32 +249,48 @@ class ContextCompactor:
         query: str,
         contexts: List[RetrievalCandidate],
         max_total_chars: int = DEFAULT_MAX_COMPACT_CHARS,
+        max_token_budget: int = DEFAULT_MAX_TOKEN_BUDGET,
     ) -> List[RetrievalCandidate]:
-        """Compact a list of retrieval candidates and enforce maximum aggregate character budget.
+        """Compact a list of retrieval candidates and enforce maximum aggregate token and character budgets.
 
         Args:
             query: Target query string.
             contexts: List of candidate retrieval models.
             max_total_chars: Maximum character budget across all formatted candidates.
+            max_token_budget: Maximum token ceiling across all candidates (default 1800, max 2000).
 
         Returns:
-            List of compacted RetrievalCandidate objects fitting within character budget.
+            List of compacted RetrievalCandidate objects fitting within token and character budgets.
         """
         if not contexts:
             return []
 
         compacted_list: List[RetrievalCandidate] = []
         current_chars = 0
+        current_tokens = 0
 
         for idx, candidate in enumerate(contexts, start=1):
             compacted = self.compact_candidate(query, candidate)
             cand_len = len(compacted.text)
+            cand_tok = self.estimate_tokens(compacted.text)
 
-            # Enforce budget guard: stop appending if we exceed the budget and have at least 2 passages
-            if current_chars + cand_len > max_total_chars and idx > 2:
-                break
+            # Check if adding this candidate exceeds budget
+            if current_tokens + cand_tok > max_token_budget or current_chars + cand_len > max_total_chars:
+                if idx > 2:
+                    break
+                else:
+                    # For top-2 candidates, attempt tighter window compaction
+                    tight_cand = self.compact_candidate(query, candidate, tight=True)
+                    t_len = len(tight_cand.text)
+                    t_tok = self.estimate_tokens(tight_cand.text)
+                    if (current_tokens + t_tok <= max_token_budget and current_chars + t_len <= max_total_chars) or idx == 1:
+                        compacted_list.append(tight_cand)
+                        current_chars += t_len
+                        current_tokens += t_tok
+                    break
 
             compacted_list.append(compacted)
             current_chars += cand_len
+            current_tokens += cand_tok
 
         return compacted_list

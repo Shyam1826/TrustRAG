@@ -46,7 +46,7 @@ r"""
    - torch: Tensor operations and device acceleration.
    - src.common.config: Default reranker model name and threshold constants.
    - src.common.schemas: Strict `RetrievalCandidate` and `ChildChunk` schemas.
-   - src.pipeline_2_retrieval.fusion (is_comparative_query): Comparative intent detection.
+   - src.pipeline_2_retrieval.fusion: Comparative intent detection and anti-starvation utilities.
 ================================================================================
 """
 
@@ -57,7 +57,7 @@ from sentence_transformers import CrossEncoder
 
 from src.common.config import config
 from src.common.schemas import ChildChunk, ParentChunk, RetrievalCandidate
-from src.pipeline_2_retrieval.fusion import is_comparative_query
+from src.pipeline_2_retrieval.fusion import is_comparative_or_multi_entity_query, is_comparative_query
 
 
 def get_optimal_device() -> str:
@@ -333,10 +333,26 @@ class CrossEncoderReranker:
             doc_counts: Dict[str, int] = defaultdict(int)
             remaining: List[RetrievalCandidate] = []
 
-            # 1. Quota-based diversification pass
+            # Anti-Starvation Pass for Comparative / Multi-Source Queries:
+            # Guarantee at least 1 top passage from each unique matched document
+            if is_comp:
+                unique_docs = {cand.doc_id for cand in expanded_candidates}
+                for doc in unique_docs:
+                    for cand in expanded_candidates:
+                        if cand.doc_id == doc and doc_counts[doc] == 0:
+                            selected.append(cand)
+                            doc_counts[doc] += 1
+                            break
+
+            selected_ids = {c.parent_id for c in selected}
+
+            # 1. Main Quota-based diversification pass
             for cand in expanded_candidates:
+                if cand.parent_id in selected_ids:
+                    continue
                 if doc_counts[cand.doc_id] < effective_quota and len(selected) < top_k:
                     selected.append(cand)
+                    selected_ids.add(cand.parent_id)
                     doc_counts[cand.doc_id] += 1
                 else:
                     remaining.append(cand)

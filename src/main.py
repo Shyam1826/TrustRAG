@@ -74,7 +74,7 @@ from src.pipeline_1_ingestion.tabular_store import TabularStore
 from src.database.connection import init_db
 from src.database.repository import DatabaseRepository
 from src.pipeline_2_retrieval.conversational_rewriter import ConversationalQueryRewriter
-from src.pipeline_2_retrieval.fusion import apply_rrf, is_comparative_query
+from src.pipeline_2_retrieval.fusion import apply_rrf, is_comparative_or_multi_entity_query, is_comparative_query
 from src.pipeline_2_retrieval.gap_detector import KnowledgeGapDetector
 from src.pipeline_2_retrieval.reranker import CrossEncoderReranker
 from src.pipeline_2_retrieval.rewriter import QueryTransformer
@@ -199,9 +199,23 @@ class TrustRAGPipeline:
                     if len(part) >= 3 and part not in all_stops and part.isalpha():
                         aliases.add(part)
 
-            # Prominent standalone entity names from header lines
+            # Prominent standalone entity names and titles from header lines
             for line in lines[:5]:
-                if not any(c.isdigit() for c in line) and ":" not in line and len(line.split()) <= 4:
+                clean_title_line = re.sub(r"^#+\s*", "", line)
+                main_title_part = clean_title_line.split(":")[0].strip()
+                # Compound terms and hyphenated phrases (e.g. "Sigma-Hunter" -> "sigma-hunter", "sigma hunter")
+                for token in re.findall(r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*", main_title_part):
+                    t_lower = token.lower()
+                    if len(t_lower) >= 3 and t_lower not in all_stops:
+                        aliases.add(t_lower)
+                        if "-" in t_lower:
+                            aliases.add(t_lower.replace("-", " "))
+                            for sub_part in t_lower.split("-"):
+                                if len(sub_part) >= 3 and sub_part not in all_stops:
+                                    aliases.add(sub_part)
+
+                # Standard author or header tokens
+                if not any(c.isdigit() for c in line) and len(line.split()) <= 5:
                     for w in line.split():
                         w_l = w.lower().strip(".,;:()")
                         if len(w_l) >= 3 and w_l not in all_stops and w_l.isalpha():
@@ -441,15 +455,22 @@ class TrustRAGPipeline:
                     skipped_count += 1
                     if file_path.suffix.lower() == ".pdf":
                         try:
-                            extract_pdf_pages(
+                            pdf_pages = extract_pdf_pages(
                                 str(file_path),
                                 doc_id=doc_id,
                                 tabular_store=self.tabular_store,
                                 user_id=user_id,
                                 thread_id=thread_id,
                             )
+                            if pdf_pages:
+                                for alias in self._extract_entity_aliases(pdf_pages, doc_id):
+                                    self.doc_entity_map[alias] = doc_id
                         except Exception:
-                            pass
+                            for alias in self._extract_entity_aliases([], doc_id):
+                                self.doc_entity_map[alias] = doc_id
+                    else:
+                        for alias in self._extract_entity_aliases([], doc_id):
+                            self.doc_entity_map[alias] = doc_id
                 else:
                     chunks = self.ingest_document(
                         str(file_path),
@@ -582,6 +603,7 @@ class TrustRAGPipeline:
                 )
 
         with self.tracer.trace_step("Rank Fusion", "src/pipeline_2_retrieval/fusion.py", "fuse_rankings"):
+            is_comp = is_comparative_or_multi_entity_query(user_query, matched_entities=matched_entities)
             fused_candidates = apply_rrf(
                 dense_ranks=dense_results,
                 sparse_ranks=sparse_results,
@@ -589,6 +611,7 @@ class TrustRAGPipeline:
                 top_n=top_k_dense,
                 child_chunk_map=self.child_chunk_map,
                 query=clean_query,
+                is_comparative=is_comp,
                 doc_filter=doc_filter,
                 user_id=user_id,
                 thread_id=thread_id,
@@ -603,6 +626,7 @@ class TrustRAGPipeline:
                 local_store=self.local_store,
                 top_k=config.retrieval.top_k_rerank,
                 doc_filter=doc_filter,
+                is_comparative=is_comp,
                 user_id=user_id,
                 thread_id=thread_id,
             )
@@ -690,10 +714,18 @@ class TrustRAGPipeline:
             self.last_route = "DuckDB SQL | Hybrid Narrative" if any(c.match_type == "tabular_sql" for c in merged_candidates) else "Hybrid Narrative"
             return merged_candidates[:top_k_rerank]
 
-        # Branch B: Solitary Query Execution
+        with self.tracer.trace_step("Query Analysis", "src/pipeline_2_retrieval/rewriter.py", "rewrite_query"):
+            doc_filter, matched_entities = self.rewriter.extract_doc_filter(
+                user_query,
+                list(self.known_doc_ids),
+                doc_entity_map=self.doc_entity_map,
+            )
+            clean_query = self.rewriter.transform(user_query, entities_to_strip=matched_entities)
+
+        is_comp = is_comparative_or_multi_entity_query(user_query, matched_entities=matched_entities)
         # Check tabular intent first (if pure relational tabular query, execute directly)
         is_tabular = self.tabular_engine.is_tabular_query(user_query, user_id=user_id, thread_id=thread_id)
-        if is_tabular and not is_comparative_query(user_query):
+        if is_tabular and not is_comp:
             try:
                 tab_candidates = self.tabular_engine.query(user_query, user_id=user_id, thread_id=thread_id)
                 if tab_candidates:
@@ -705,14 +737,6 @@ class TrustRAGPipeline:
         all_tabular_candidates: List[RetrievalCandidate] = []
         all_dense_ranks: List[Tuple[str, int, float]] = []
         all_sparse_ranks: List[Tuple[str, int, float]] = []
-
-        with self.tracer.trace_step("Query Analysis", "src/pipeline_2_retrieval/rewriter.py", "rewrite_query"):
-            doc_filter, matched_entities = self.rewriter.extract_doc_filter(
-                user_query,
-                list(self.known_doc_ids),
-                doc_entity_map=self.doc_entity_map,
-            )
-            clean_query = self.rewriter.transform(user_query, entities_to_strip=matched_entities)
 
         # Execute dense, sparse, and tabular checks concurrently
         with self.tracer.trace_step("Dense/Sparse Search", "src/pipeline_2_retrieval/search_dense.py", "search"):
@@ -743,6 +767,7 @@ class TrustRAGPipeline:
                     top_n=top_k_dense,
                     child_chunk_map=self.child_chunk_map,
                     query=clean_query,
+                    is_comparative=is_comp,
                     doc_filter=doc_filter,
                     user_id=user_id,
                     thread_id=thread_id,
@@ -758,6 +783,7 @@ class TrustRAGPipeline:
                     local_store=self.local_store,
                     top_k=top_k_rerank,
                     doc_filter=doc_filter,
+                    is_comparative=is_comp,
                     user_id=user_id,
                     thread_id=thread_id,
                 )
@@ -791,6 +817,12 @@ class TrustRAGPipeline:
             TrustAuditReport containing draft text, per-claim audits, and safety action.
         """
         self.tracer.clear()
+
+        # Turn-level state isolation: reset tabular engine state and route for this query
+        if hasattr(self, "tabular_engine") and self.tabular_engine is not None:
+            self.tabular_engine.last_sql = None
+            self.tabular_engine.last_rows = []
+        self.last_route = "Hybrid Narrative"
 
         if not user_query or not user_query.strip():
             self.last_trace = self.tracer.get_trace()
@@ -928,8 +960,15 @@ class TrustRAGPipeline:
         audit_report.grounding_mode = GroundingMode.CLOSED_WORLD
         audit_report.trust_score = audit_report.faithfulness_score
         audit_report.verdict = audit_report.action
-        audit_report.source_attribution = "DOCUMENT_VAULT"
-        audit_report.gap_reason = "SUFFICIENT_EVIDENCE"
+        audit_report.source_attribution = "INTERNAL_DOCUMENT_VAULT"
+        audit_report.gap_reason = None
+        audit_report.route = self.last_route
+        if self.last_route == "DuckDB SQL":
+            audit_report.sql_query = getattr(self.tabular_engine, "last_sql", None)
+            audit_report.tabular_results = getattr(self.tabular_engine, "last_rows", None)
+        else:
+            audit_report.sql_query = None
+            audit_report.tabular_results = None
 
         self.last_trace = self.tracer.get_trace()
         return audit_report

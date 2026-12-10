@@ -10,7 +10,10 @@ ingestion:
     - ".xls"
     - ".csv"
     - ".txt"
-  manifest_path: "data/ingestion_manifest.json"
+    - ".jpg"
+    - ".jpeg"
+    - ".png"
+  manifest_path: "data/processed/ingestion_manifest.json"
 
 chunking:
   parent_size: 1400

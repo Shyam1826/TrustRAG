@@ -2,14 +2,16 @@ r"""
 ================================================================================
 1. PURPOSE & ROLE:
    - Module: src/pipeline_1_ingestion/parser.py
-   - Role: Document intelligence and layout-aware PDF extraction engine for TrustRAG.
+   - Role: Document intelligence and layout-aware PDF and multimodal extraction engine for TrustRAG.
    - Purpose: Extracts raw text and exact document provenance coordinates (physical
      page bounding boxes [x0, top, x1, bottom], text lines, and layout blocks) from
-     PDF documents using pdfplumber with PyMuPDF (fitz) fallback. Dynamically normalizes
-     collapsed whitespace, mathematical equations, and font tokenization boundaries.
+     PDF documents using pdfplumber with PyMuPDF (fitz) fallback. Extracts multimodal
+     image documents (.jpg, .jpeg, .png) with graceful OCR fallback supporting pytesseract,
+     pure-Python OCR engines, and structured metadata/vector layer extraction.
+     Dynamically normalizes collapsed whitespace, mathematical equations, and font boundaries.
 
 2. INPUT (IP):
-   - file_path (str): File system path to the input PDF document.
+   - file_path (str | Path): File system path to the input PDF or image document.
    - engine (str, default="auto"): Parsing engine ('auto', 'pdfplumber', 'fitz').
    - Source: Raw document storage (`data/raw/`) or user-supplied file path.
 
@@ -18,39 +20,26 @@ r"""
    - Dynamic Whitespace & Layout Preservation:
      * Configures PyMuPDF extraction flags combining TEXTFLAGS_SEARCH, TEXT_DEHYPHENATE,
        and TEXT_PRESERVE_WHITESPACE to prevent font glyph and operator collapsing.
-     * Applies generalized boundary restoration:
-       - Restores letter-digit-title boundaries: `re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', text)`.
-       - Restores operator and equation boundaries: `re.sub(r'([a-zA-Z0-9])\s*([=+*><])\s*([a-zA-Z0-9])', r'\1 \2 \3', text)`.
-       - Normalizes mathematical division, subtraction, and section numbering boundaries
-         (e.g., `3.1GAMESEEDCOLLECTION` -> `3.1 GAME SEED COLLECTION`).
-       - Shields URLs, paths, and citation anchors from boundary perturbations.
+     * Applies generalized boundary restoration for titles, numbers, operators, and equations.
    - Dual-Engine Coordinate Capture:
-     * When engine is 'pdfplumber' or 'auto':
-       - Opens PDF via `pdfplumber.open()`.
-       - Extracts text lines with exact physical coordinates [x0, top, x1, bottom].
-       - Sorts lines in column-aware reading order (left-to-right columns, top-to-bottom vertical).
-       - Computes overall page bounding box enclosing all valid text lines.
-     * When engine is 'fitz' or pdfplumber encounters an unrecoverable format error:
-       - Opens PDF via PyMuPDF context manager (`fitz.open()`).
-       - Extracts layout-aware text blocks with bounding boxes [x0, y0, x1, y1].
-       - Computes column buckets and vertical reading order.
+     * Column-aware reading order extraction via pdfplumber or PyMuPDF.
+   - Multimodal Image & Diagram Text Extraction:
+     * Attempts system binary OCR via pytesseract.
+     * Fallback: If pytesseract is absent or fails, invokes pure-Python OCR engines or structured
+       metadata/vector text layers before falling back to metadata heuristics, allowing diagrams
+       and architecture charts to yield readable text blocks.
    - Filters empty pages gracefully and standardizes 1-indexed page numbering.
 
 4. OUTPUT (OP):
-   - list[dict[str, Any]]: List of dictionaries containing:
-     * "page_number" (int): 1-indexed physical page number.
-     * "raw_text" (str): Extracted text content with normalized spacing.
-     * "bbox" (list[float]): Overall page bounding box [x0, top, x1, bottom].
-     * "lines" (list[dict]): Per-line text and bounding box coordinates.
-     * "blocks" (list[dict]): Per-block text and bounding box coordinates.
+   - list[dict[str, Any]]: List of dictionaries containing page_number, raw_text, bbox, lines, blocks.
    - Consumed by: `src/pipeline_1_ingestion/chunker.py` and `src/pipeline_1_ingestion/cleaner.py`.
 
 5. LIBRARIES & DEPENDENCIES:
    - pdfplumber: Layout analysis and word/line bounding box coordinate extraction.
    - fitz (PyMuPDF): High-performance C-based PDF parsing fallback.
-   - pathlib.Path: Standard library for robust cross-platform path validation.
-   - sklearn.feature_extraction.text: ENGLISH_STOP_WORDS for compound boundary segmentation.
-   - typing (List, Dict, Any, Optional): Python type hints.
+   - PIL (Image): Image handling and metadata inspection.
+   - pytesseract: Optical character recognition engine.
+   - pathlib.Path, re, typing (List, Dict, Any, Optional, Union).
 ================================================================================
 """
 
@@ -602,13 +591,73 @@ def extract_pdf_pages(
         raise RuntimeError(f"Failed to extract text from PDF '{file_path}': {e}") from e
 
 
+# Optional custom pure-Python OCR engine hook for runtime extension or test injection
+_CUSTOM_PURE_PYTHON_OCR: Optional[Any] = None
+
+
+def set_pure_python_ocr_engine(engine: Optional[Any]) -> None:
+    """Register an optional pure-Python OCR callable or engine for image text extraction."""
+    global _CUSTOM_PURE_PYTHON_OCR
+    _CUSTOM_PURE_PYTHON_OCR = engine
+
+
+def _extract_image_text_pure_python_fallback(path: Path, img: Any) -> Optional[str]:
+    """Attempt pure-Python OCR and structured text layer extraction when binary OCR is absent."""
+    global _CUSTOM_PURE_PYTHON_OCR
+    if _CUSTOM_PURE_PYTHON_OCR is not None:
+        try:
+            res = _CUSTOM_PURE_PYTHON_OCR(img if hasattr(img, "size") else path)
+            if res and isinstance(res, str) and res.strip():
+                return res.strip()
+        except Exception as e:
+            print(f"[OCR Fallback Warning] Custom pure-Python OCR error: {e}")
+
+    # 1. Attempt PyMuPDF structured text layer (for diagrams/PDF-converted images with vector/text streams)
+    try:
+        import fitz
+        doc = fitz.open(str(path))
+        if len(doc) > 0:
+            fitz_text = doc[0].get_text("text").strip()
+            if fitz_text:
+                return fitz_text
+    except Exception:
+        pass
+
+    # 2. Check for dynamic pure-Python OCR packages (e.g. easyocr, pyocr)
+    for pkg in ("easyocr", "pyocr"):
+        try:
+            mod = __import__(pkg)
+            if pkg == "easyocr":
+                reader = mod.Reader(["en"], gpu=False)
+                res = reader.readtext(str(path), detail=0)
+                if res:
+                    return "\n".join(res).strip()
+        except Exception:
+            pass
+
+    # 3. Extract structured text chunks from image metadata (PNG tEXt/iTXt, JPEG UserComment, description)
+    try:
+        info = getattr(img, "info", {})
+        metadata_texts = []
+        for key in ("description", "caption", "comment", "title", "prompt", "text", "workflow"):
+            val = info.get(key)
+            if val and isinstance(val, str) and val.strip():
+                metadata_texts.append(val.strip())
+        if metadata_texts:
+            return "\n".join(metadata_texts).strip()
+    except Exception:
+        pass
+
+    return None
+
+
 def extract_image_document(
     file_path: Union[str, Path],
     doc_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Extract textual content, metadata, and OCR transcript from multimodal images (.jpg, .jpeg, .png).
 
-    Uses pytesseract with graceful fallback if the Tesseract binary is absent.
+    Uses pytesseract with graceful pure-Python OCR fallback if the binary is absent.
 
     Args:
         file_path: Path to target image file.
@@ -637,7 +686,7 @@ def extract_image_document(
             extracted_ocr_text = ""
             has_ocr = False
 
-            # Graceful OCR attempt
+            # Primary attempt: system binary pytesseract
             try:
                 import pytesseract
                 ocr_out = pytesseract.image_to_string(img)
@@ -645,10 +694,22 @@ def extract_image_document(
                     extracted_ocr_text = ocr_out.strip()
                     has_ocr = True
             except Exception as e:
-                print(
-                    f"[OCR Warning] Optical character recognition skipped for '{path.name}': {e}. "
-                    "Falling back to image layout/metadata heuristics."
-                )
+                # If system pytesseract is missing or fails, attempt pure-Python OCR / structured fallback
+                fallback_txt = _extract_image_text_pure_python_fallback(path, img)
+                if fallback_txt:
+                    extracted_ocr_text = fallback_txt
+                    has_ocr = True
+                else:
+                    print(
+                        f"[OCR Warning] Optical character recognition skipped for '{path.name}': {e}. "
+                        "Falling back to image layout/metadata heuristics."
+                    )
+
+            if not extracted_ocr_text:
+                fallback_txt = _extract_image_text_pure_python_fallback(path, img)
+                if fallback_txt:
+                    extracted_ocr_text = fallback_txt
+                    has_ocr = True
 
             # Construct structured narrative representation
             header = f"## Image Document: {effective_doc_id} ({width}x{height} {img_format})"
