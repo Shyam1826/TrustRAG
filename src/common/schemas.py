@@ -18,6 +18,7 @@ r"""
    - Defines GroundingMode ("CLOSED_WORLD", "OPEN_WORLD_FALLBACK") to distinguish
      vault-grounded reports from open-world parametric fallback responses.
    - Tracks `chunk_index` and `section_name` for structural scope and neighbor expansion.
+   - Captures per-stage latency telemetry (`stage_timings_ms`) on `TrustAuditReport`.
 
 4. OUTPUT (OP):
    - Strictly validated Pydantic model classes and instances.
@@ -157,3 +158,4 @@ class TrustAuditReport(StrictBaseModel):
     route: Optional[str] = None
     sql_query: Optional[str] = None
     tabular_results: Optional[List[Dict[str, Any]]] = None
+    stage_timings_ms: Dict[str, float] = Field(default_factory=dict)

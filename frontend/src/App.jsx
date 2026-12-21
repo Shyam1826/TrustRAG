@@ -12,9 +12,12 @@ export default function App() {
   const [messages, setMessages] = useState([]);
   const [documents, setDocuments] = useState([]);
   const [tables, setTables] = useState([]);
+  const [activeSourceDir, setActiveSourceDir] = useState('data/raw');
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshStatus, setRefreshStatus] = useState(null);
+  const [loadingFolder, setLoadingFolder] = useState(false);
+  const [folderFeedback, setFolderFeedback] = useState(null);
 
   // Inspector & Modal State
   const [activeProvenance, setActiveProvenance] = useState(null); // { docKey, coordinate }
@@ -31,6 +34,9 @@ export default function App() {
         const data = await res.json();
         setDocuments(data.documents || []);
         setTables(data.tables || []);
+        if (data.active_source_dir) {
+          setActiveSourceDir(data.active_source_dir);
+        }
       }
     } catch (err) {
       console.error('Failed to load documents catalog:', err);
@@ -144,6 +150,9 @@ export default function App() {
         const data = await res.json();
         setDocuments(data.documents || []);
         setTables(data.tables || []);
+        if (data.active_source_dir) {
+          setActiveSourceDir(data.active_source_dir);
+        }
         setRefreshStatus(`Vault synced (${data.documents?.length || 0} doc${data.documents?.length === 1 ? '' : 's'})`);
       } else {
         setRefreshStatus('Sync failed');
@@ -154,6 +163,55 @@ export default function App() {
     } finally {
       setRefreshing(false);
       setTimeout(() => setRefreshStatus(null), 4000);
+    }
+  };
+
+  // Handle Dynamic Folder Switching
+  const handleLoadFolder = async (directoryPath) => {
+    const trimmedPath = (directoryPath || '').trim();
+    if (!trimmedPath) {
+      setFolderFeedback({ type: 'error', message: 'Enter a directory path to load.' });
+      return;
+    }
+
+    setLoadingFolder(true);
+    setFolderFeedback(null);
+    try {
+      const res = await fetch(`${API_BASE}/vault/set-directory`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          directory_path: trimmedPath,
+          force_reindex: false,
+          clear_previous: true,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        const resolvedDir = data.active_source_dir || trimmedPath;
+        const count = data.indexed_files ?? 0;
+        setActiveSourceDir(resolvedDir);
+        setDocuments(data.documents || []);
+        setTables(data.tables || []);
+        setFolderFeedback({
+          type: 'success',
+          message: `Indexed ${count} file${count === 1 ? '' : 's'} from ${resolvedDir}`,
+        });
+        await fetchCatalogs();
+      } else {
+        setFolderFeedback({
+          type: 'error',
+          message: data.detail || 'Failed to load folder.',
+        });
+      }
+    } catch (err) {
+      console.error('Failed to switch vault directory:', err);
+      setFolderFeedback({
+        type: 'error',
+        message: err.message || 'Network error while loading folder.',
+      });
+    } finally {
+      setLoadingFolder(false);
     }
   };
 
@@ -277,9 +335,13 @@ export default function App() {
           onDeleteThread={handleDeleteThread}
           documents={documents}
           tables={tables}
+          activeSourceDir={activeSourceDir}
           onRefresh={handleRefreshDocuments}
           refreshing={refreshing}
           refreshStatus={refreshStatus}
+          onLoadFolder={handleLoadFolder}
+          loadingFolder={loadingFolder}
+          folderFeedback={folderFeedback}
         />
 
         <ChatArea

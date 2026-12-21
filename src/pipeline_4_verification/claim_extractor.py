@@ -41,7 +41,7 @@ r"""
        relational copula assertions (`The {label} is {val}.`).
      * Anchors short items/specifications with active section scope.
      * Ensures single-token fragments are never emitted without a relational copula ('is', 'features', 'contains').
-   - Step 11: Preserves citation tags (`[Doc-k]`) on extracted atomic claims to retain lineage and emits `AtomicClaim` models with sequential IDs (`claim_0`, `claim_1`, ...).
+   - Step 11: Strips all inline `[Doc-k]` tags from `claim_text` so DeBERTa-v3 evaluates clean natural-language hypotheses while storing citation lineage in `cited_doc_id` and `cited_doc_ids` on emitted `AtomicClaim` models with sequential IDs (`claim_0`, `claim_1`, ...).
 
 4. OUTPUT (OP):
    - list[AtomicClaim]: Complete, multi-citation unified grammatical proposition models.
@@ -357,14 +357,12 @@ class AtomicClaimExtractor:
                     else:
                         anchored_claim = clean_claim
 
-                if not anchored_claim.endswith("."):
+                # Step 11: Strip any inline citation tags from claim_text so NLI receives clean hypotheses
+                # while citation lineage remains populated in cited_doc_id and cited_doc_ids.
+                anchored_claim = re.sub(r"\s*\[(?:Doc[\s:_-]*)?\d+\]", "", anchored_claim, flags=re.IGNORECASE).strip()
+                anchored_claim = re.sub(r"\s+([.,;!?])", r"\1", anchored_claim)
+                if anchored_claim and not anchored_claim.endswith("."):
                     anchored_claim += "."
-
-                # Step 11: Preserve Citation Lineage - If sentence ends with or contains [Doc-k],
-                # ensure that tag is attached to the atomic claim so citation lineage is preserved across extraction.
-                if effective_citations and not any(f"[{c}]" in anchored_claim for c in effective_citations):
-                    cit_str = "".join(f"[{c}]" if not (c.startswith("[") and c.endswith("]")) else c for c in effective_citations)
-                    anchored_claim = f"{anchored_claim.rstrip('.').strip()} {cit_str}."
 
                 # Multi-Citation Association: Emit AtomicClaim containing all cited handles
                 claim_id = f"claim_{claim_counter}"

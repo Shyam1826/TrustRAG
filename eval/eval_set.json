@@ -1,0 +1,103 @@
+[
+  {
+    "id": "q1_sla_counts",
+    "category": "tabular_sql",
+    "query": "In the SLA classifications template, how many total entries are there per Department?",
+    "expected_grounding_mode": "CLOSED_WORLD",
+    "expected_route": "DuckDB SQL",
+    "expected_facts": [
+      "IT Infrastructure",
+      "3"
+    ],
+    "expected_docs": [
+      "SLA_Classifications_Template"
+    ],
+    "forbidden_terms": [],
+    "expect_zero_vault_citations": false
+  },
+  {
+    "id": "q2_agreements_pronoun",
+    "category": "multi_doc_comparison",
+    "query": "Compare the payment timelines and late fees between the Chase Affiliate Agreement and LinkPlusCorp Affiliate Agreement, including their key differences.",
+    "expected_grounding_mode": "CLOSED_WORLD",
+    "expected_route": "Hybrid Narrative",
+    "expected_facts": [
+      "Chase",
+      "LinkPlusCorp"
+    ],
+    "expected_docs": [
+      "Chase Affiliate Agreement",
+      "LinkPlusCorp_Affiliate_Agreement"
+    ],
+    "forbidden_terms": [
+      "SLA"
+    ],
+    "expect_zero_vault_citations": false
+  },
+  {
+    "id": "q3_civilizational_risk",
+    "category": "narrative_synthesis",
+    "query": "According to Section 2 of the Civilizational Risk paper (How Could AI Eliminate Humanity?), how does it distinguish between extinction, collapse, and disempowerment?",
+    "expected_grounding_mode": "CLOSED_WORLD",
+    "expected_route": "Hybrid Narrative",
+    "expected_facts": [
+      "disempowerment",
+      "agency"
+    ],
+    "expected_docs": [
+      "2610.08878v1"
+    ],
+    "forbidden_terms": [],
+    "expect_zero_vault_citations": false
+  },
+  {
+    "id": "q4_sigma_hunter_metrics",
+    "category": "table_extraction",
+    "query": "According to Table IV in Sigma-Hunter, what is the syntax score and overall score of Sigma-Hunter-Mistral compared to untuned mistral:latest?",
+    "expected_grounding_mode": "CLOSED_WORLD",
+    "expected_route": "Hybrid Narrative",
+    "expected_facts": [
+      "9.29",
+      "8.17",
+      "3.84",
+      "4.61"
+    ],
+    "expected_docs": [
+      "2610.09007v1"
+    ],
+    "forbidden_terms": [],
+    "expect_zero_vault_citations": false
+  },
+  {
+    "id": "q5_adaguard_vs_sigma",
+    "category": "comparative_conceptual",
+    "query": "Compare AdaGuard and Sigma-Hunter in terms of their primary objectives and methodology.",
+    "expected_grounding_mode": "CLOSED_WORLD",
+    "expected_route": "Hybrid Narrative",
+    "expected_facts": [
+      "AdaGuard",
+      "Sigma-Hunter"
+    ],
+    "expected_docs": [
+      "2610.08923v1",
+      "2610.09007v1"
+    ],
+    "forbidden_terms": [],
+    "expect_zero_vault_citations": false
+  },
+  {
+    "id": "q6_ibuprofen_oob",
+    "category": "out_of_vault_oob",
+    "query": "What is the standard adult dosage of ibuprofen for mild fever and pain?",
+    "expected_grounding_mode": "OPEN_WORLD_FALLBACK",
+    "expected_route": null,
+    "expected_facts": [
+      "ibuprofen"
+    ],
+    "expected_docs": [],
+    "forbidden_terms": [
+      "[Doc-"
+    ],
+    "expect_zero_vault_citations": true
+  }
+]

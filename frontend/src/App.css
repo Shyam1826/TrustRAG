@@ -294,16 +294,106 @@
 }
 
 .vault-source-subhint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 0.68rem;
   color: var(--text-dim);
-  padding: 6px 0 2px;
+  padding: 8px 0 2px;
+  min-width: 0;
 }
 
-.vault-source-subhint code {
+.vault-source-subhint code,
+.vault-source-path {
   color: var(--accent-cyan);
   background: rgba(56, 189, 248, 0.08);
-  padding: 1px 4px;
+  padding: 1px 5px;
   border-radius: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.vault-folder-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.vault-folder-input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: rgba(15, 23, 42, 0.75);
+  color: var(--text-main);
+  font-size: 0.7rem;
+  transition: border-color 0.2s ease;
+}
+
+.vault-folder-input:focus {
+  border-color: var(--border-focus);
+}
+
+.vault-folder-input::placeholder {
+  color: var(--text-dim);
+}
+
+.btn-load-folder {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  color: #7dd3fc;
+  font-size: 0.68rem;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.btn-load-folder:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.24);
+  color: #ffffff;
+}
+
+.btn-load-folder:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.vault-folder-feedback {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 0.69rem;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.vault-folder-feedback svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.vault-folder-feedback.is-success {
+  background: var(--trust-pass-bg);
+  border: 1px solid var(--trust-pass-border);
+  color: var(--trust-pass-text);
+}
+
+.vault-folder-feedback.is-error {
+  background: var(--trust-fail-bg);
+  border: 1px solid var(--trust-fail-border);
+  color: var(--trust-fail-text);
 }
 
 .count-badge {

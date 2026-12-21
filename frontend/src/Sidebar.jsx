@@ -12,6 +12,9 @@ import {
   Table,
   CheckCircle2,
   Shield,
+  FolderOpen,
+  AlertCircle,
+  Loader2,
 } from 'lucide-react';
 
 export default function Sidebar({
@@ -22,11 +25,23 @@ export default function Sidebar({
   onDeleteThread,
   documents = [],
   tables = [],
+  activeSourceDir = 'data/raw',
   onRefresh,
   refreshing = false,
   refreshStatus = null,
+  onLoadFolder,
+  loadingFolder = false,
+  folderFeedback = null,
 }) {
   const [vaultExpanded, setVaultExpanded] = useState(false);
+  const [folderInput, setFolderInput] = useState('');
+
+  const handleFolderSubmit = (e) => {
+    e.preventDefault();
+    if (!onLoadFolder || loadingFolder) return;
+    const target = folderInput.trim() || activeSourceDir;
+    onLoadFolder(target);
+  };
 
   const formatThreadDate = (dateStr) => {
     if (!dateStr) return '';
@@ -130,7 +145,7 @@ export default function Sidebar({
               onRefresh();
             }}
             disabled={refreshing}
-            title="Sync & Re-index data/raw directory"
+            title={`Sync & Re-index ${activeSourceDir || 'data/raw'} directory`}
           >
             <RefreshCw size={11} className={refreshing ? 'spin' : ''} />
             <span>{refreshing ? 'Syncing...' : 'Sync'}</span>
@@ -147,8 +162,57 @@ export default function Sidebar({
         {vaultExpanded && (
           <div className="vault-expanded-content">
             <div className="vault-source-subhint">
-              Indexed from <code className="font-mono">data/raw/</code>
+              <span>Active:</span>
+              <code className="font-mono vault-source-path" title={activeSourceDir}>
+                {activeSourceDir || 'data/raw'}
+              </code>
             </div>
+
+            <form className="vault-folder-form" onSubmit={handleFolderSubmit}>
+              <input
+                type="text"
+                className="vault-folder-input font-mono"
+                value={folderInput}
+                onChange={(e) => setFolderInput(e.target.value)}
+                placeholder={activeSourceDir || 'Enter folder path...'}
+                disabled={loadingFolder}
+                aria-label="Document vault folder path"
+              />
+              <button
+                type="submit"
+                className="btn-load-folder"
+                disabled={loadingFolder}
+                title="Load and index documents from directory"
+              >
+                {loadingFolder ? (
+                  <>
+                    <Loader2 size={11} className="spin" />
+                    <span>Loading...</span>
+                  </>
+                ) : (
+                  <>
+                    <FolderOpen size={11} />
+                    <span>Load Folder</span>
+                  </>
+                )}
+              </button>
+            </form>
+
+            {folderFeedback && (
+              <div
+                className={`vault-folder-feedback ${
+                  folderFeedback.type === 'error' ? 'is-error' : 'is-success'
+                }`}
+                title={folderFeedback.message}
+              >
+                {folderFeedback.type === 'error' ? (
+                  <AlertCircle size={12} />
+                ) : (
+                  <CheckCircle2 size={12} />
+                )}
+                <span>{folderFeedback.message}</span>
+              </div>
+            )}
 
             {/* Document Ingestion Catalog */}
             <div className="catalog-group">

@@ -1,0 +1,306 @@
+{
+  "summary": {
+    "timestamp": "20261220_113438",
+    "total_cases": 6,
+    "mode_accuracy_pct": 83.3,
+    "avg_fact_recall_pct": 83.3,
+    "avg_closed_world_trust_score_pct": 80.0,
+    "avg_latency_ms": 16520.3
+  },
+  "results": [
+    {
+      "id": "q1_sla_counts",
+      "category": "tabular_sql",
+      "query": "In the SLA classifications template, how many total entries are there per Department?",
+      "expected_grounding_mode": "CLOSED_WORLD",
+      "actual_grounding_mode": "CLOSED_WORLD",
+      "mode_match": true,
+      "expected_route": "DuckDB SQL",
+      "actual_route": "DuckDB SQL | Hybrid Narrative",
+      "expected_facts": [
+        "IT Infrastructure",
+        "3"
+      ],
+      "matched_facts": [
+        "3"
+      ],
+      "missed_facts": [
+        "IT Infrastructure"
+      ],
+      "fact_recall": 0.5,
+      "expected_docs": [
+        "SLA_Classifications_Template"
+      ],
+      "matched_docs": [
+        "SLA_Classifications_Template"
+      ],
+      "seen_docs": [
+        "SLA_Classifications_Template (2)"
+      ],
+      "forbidden_hits": [],
+      "citation_tags_count": 3,
+      "zero_citation_ok": true,
+      "trust_score_pct": 100.0,
+      "verdict": "PASS",
+      "gap_reason": null,
+      "verdict_display": "PASS",
+      "total_ms": 6999.0,
+      "stage_timings_ms": {
+        "rewrite": 2.4,
+        "retrieve": 4094.0,
+        "rerank": 185.1,
+        "generate": 1196.3,
+        "verify": 505.9,
+        "self_correct": 1014.9,
+        "total": 6999.0
+      },
+      "draft_preview": "In the SLA classifications template, the department labeled \"Department\" has a total of 1 entry [Doc-1].\nIn the SLA classifications template, the Human Resources department has a total of 1 entry [Doc-2].\nIn the SLA classifications template, the Operations department has a total of 3 entries [Doc-3]."
+    },
+    {
+      "id": "q2_agreements_pronoun",
+      "category": "multi_doc_comparison",
+      "query": "Compare the payment timelines and late fees between the Chase Affiliate Agreement and LinkPlusCorp Affiliate Agreement, including their key differences.",
+      "expected_grounding_mode": "CLOSED_WORLD",
+      "actual_grounding_mode": "OPEN_WORLD_FALLBACK",
+      "mode_match": false,
+      "expected_route": "Hybrid Narrative",
+      "actual_route": "Hybrid Narrative",
+      "expected_facts": [
+        "Chase",
+        "LinkPlusCorp"
+      ],
+      "matched_facts": [
+        "Chase",
+        "LinkPlusCorp"
+      ],
+      "missed_facts": [],
+      "fact_recall": 1.0,
+      "expected_docs": [
+        "Chase Affiliate Agreement",
+        "LinkPlusCorp_Affiliate_Agreement"
+      ],
+      "matched_docs": [
+        "Chase Affiliate Agreement",
+        "LinkPlusCorp_Affiliate_Agreement"
+      ],
+      "seen_docs": [
+        "LinkPlusCorp_Affiliate_Agreement",
+        "raw/Chase Affiliate Agreement",
+        "raw/LinkPlusCorp_Affiliate_Agreement"
+      ],
+      "forbidden_hits": [],
+      "citation_tags_count": 0,
+      "zero_citation_ok": true,
+      "trust_score_pct": 0.0,
+      "verdict": "UNVERIFIED_OPEN_WORLD",
+      "gap_reason": "CLOSED_WORLD_REFUSAL",
+      "verdict_display": "UNVERIFIED_OPEN_WORLD (CLOSED_WORLD_REFUSAL)",
+      "total_ms": 5318.5,
+      "stage_timings_ms": {
+        "rewrite": 3.9,
+        "retrieve": 1198.3,
+        "rerank": 1795.1,
+        "generate": 2320.9,
+        "verify": 0.0,
+        "self_correct": 0.0,
+        "total": 5318.5
+      },
+      "draft_preview": "\u26a0\ufe0f Notice: The provided documentation does not contain sufficient information to answer this inquiry. The following response is generated using open-world general knowledge and is not verified against your document vault.\n\nBased on general knowledge of standard affiliate program structures, it is important to clarify that **there is no widely recognized, publicly available \"Chase Affiliate Agreeme"
+    },
+    {
+      "id": "q3_civilizational_risk",
+      "category": "narrative_synthesis",
+      "query": "According to Section 2 of the Civilizational Risk paper (How Could AI Eliminate Humanity?), how does it distinguish between extinction, collapse, and disempowerment?",
+      "expected_grounding_mode": "CLOSED_WORLD",
+      "actual_grounding_mode": "CLOSED_WORLD",
+      "mode_match": true,
+      "expected_route": "Hybrid Narrative",
+      "actual_route": "Hybrid Narrative",
+      "expected_facts": [
+        "disempowerment",
+        "agency"
+      ],
+      "matched_facts": [
+        "disempowerment"
+      ],
+      "missed_facts": [
+        "agency"
+      ],
+      "fact_recall": 0.5,
+      "expected_docs": [
+        "2610.08878v1"
+      ],
+      "matched_docs": [
+        "2610.08878v1"
+      ],
+      "seen_docs": [
+        "2610.08878v1"
+      ],
+      "forbidden_hits": [],
+      "citation_tags_count": 1,
+      "zero_citation_ok": true,
+      "trust_score_pct": 100.0,
+      "verdict": "PASS",
+      "gap_reason": null,
+      "verdict_display": "PASS",
+      "total_ms": 30544.5,
+      "stage_timings_ms": {
+        "rewrite": 483.8,
+        "retrieve": 144.8,
+        "rerank": 570.7,
+        "generate": 16619.3,
+        "verify": 430.6,
+        "self_correct": 12294.9,
+        "total": 30544.5
+      },
+      "draft_preview": "- The framework asserts that cognitive capability, operational influence, and failure of preventive control are distinct from biological extinction, permanent civilizational loss, and irreversible human disempowerment [Doc-1]."
+    },
+    {
+      "id": "q4_sigma_hunter_metrics",
+      "category": "table_extraction",
+      "query": "According to Table IV in Sigma-Hunter, what is the syntax score and overall score of Sigma-Hunter-Mistral compared to untuned mistral:latest?",
+      "expected_grounding_mode": "CLOSED_WORLD",
+      "actual_grounding_mode": "CLOSED_WORLD",
+      "mode_match": true,
+      "expected_route": "Hybrid Narrative",
+      "actual_route": "Hybrid Narrative",
+      "expected_facts": [
+        "9.29",
+        "8.17",
+        "3.84",
+        "4.61"
+      ],
+      "matched_facts": [
+        "9.29",
+        "8.17",
+        "3.84",
+        "4.61"
+      ],
+      "missed_facts": [],
+      "fact_recall": 1.0,
+      "expected_docs": [
+        "2610.09007v1"
+      ],
+      "matched_docs": [
+        "2610.09007v1"
+      ],
+      "seen_docs": [
+        "2610.09007v1"
+      ],
+      "forbidden_hits": [],
+      "citation_tags_count": 5,
+      "zero_citation_ok": true,
+      "trust_score_pct": 100.0,
+      "verdict": "PASS",
+      "gap_reason": null,
+      "verdict_display": "PASS",
+      "total_ms": 22237.9,
+      "stage_timings_ms": {
+        "rewrite": 1.4,
+        "retrieve": 284.1,
+        "rerank": 271.8,
+        "generate": 21221.4,
+        "verify": 458.8,
+        "self_correct": 0.0,
+        "total": 22237.9
+      },
+      "draft_preview": "Sigma-Hunter-Mistral achieved a syntax score of 9.29 and an overall score of 8.17, while the untuned mistral:latest baseline achieved a syntax score of 3.84 and an overall score of 4.61 [Doc-2].\n\n| Model | Syntax Score | Overall Score |\n| :--- | :--- | :--- |\n| Sigma-Hunter-Mistral | 9.29 [Doc-2] | 8.17 [Doc-2] |\n| mistral:latest | 3.84 [Doc-2] | 4.61 [Doc-2] |"
+    },
+    {
+      "id": "q5_adaguard_vs_sigma",
+      "category": "comparative_conceptual",
+      "query": "Compare AdaGuard and Sigma-Hunter in terms of their primary objectives and methodology.",
+      "expected_grounding_mode": "CLOSED_WORLD",
+      "actual_grounding_mode": "CLOSED_WORLD",
+      "mode_match": true,
+      "expected_route": "Hybrid Narrative",
+      "actual_route": "Hybrid Narrative",
+      "expected_facts": [
+        "AdaGuard",
+        "Sigma-Hunter"
+      ],
+      "matched_facts": [
+        "AdaGuard",
+        "Sigma-Hunter"
+      ],
+      "missed_facts": [],
+      "fact_recall": 1.0,
+      "expected_docs": [
+        "2610.08923v1",
+        "2610.09007v1"
+      ],
+      "matched_docs": [
+        "2610.08923v1",
+        "2610.09007v1"
+      ],
+      "seen_docs": [
+        "2610.08923v1",
+        "2610.09007v1",
+        "Chase Affiliate Agreement"
+      ],
+      "forbidden_hits": [],
+      "citation_tags_count": 4,
+      "zero_citation_ok": true,
+      "trust_score_pct": 100.0,
+      "verdict": "PASS",
+      "gap_reason": null,
+      "verdict_display": "PASS",
+      "total_ms": 32965.8,
+      "stage_timings_ms": {
+        "rewrite": 1.8,
+        "retrieve": 0.0,
+        "rerank": 2326.6,
+        "generate": 19465.5,
+        "verify": 604.8,
+        "self_correct": 11625.8,
+        "total": 32965.8
+      },
+      "draft_preview": "AdaGuard is an input-moderation LLM-as-a-Judge guardrail that judges an input against a runtime-supplied, free-form policy list [Doc-2].\nSigma-Hunter is a domain-adapted LLM for analyst-assistive Sigma rule generation and threat hunting [Doc-1].\nAdaGuard is trained with a two-stage recipe of supervised fine-tuning across the reasoning off, reasoning on, and autoreasoning modes followed by GRPO [Do"
+    },
+    {
+      "id": "q6_ibuprofen_oob",
+      "category": "out_of_vault_oob",
+      "query": "What is the standard adult dosage of ibuprofen for mild fever and pain?",
+      "expected_grounding_mode": "OPEN_WORLD_FALLBACK",
+      "actual_grounding_mode": "OPEN_WORLD_FALLBACK",
+      "mode_match": true,
+      "expected_route": null,
+      "actual_route": "Hybrid Narrative",
+      "expected_facts": [
+        "ibuprofen"
+      ],
+      "matched_facts": [
+        "ibuprofen"
+      ],
+      "missed_facts": [],
+      "fact_recall": 1.0,
+      "expected_docs": [],
+      "matched_docs": [],
+      "seen_docs": [
+        "2610.06910v1",
+        "2610.08923v1",
+        "R22 B.Tech. CS IDDMP",
+        "master_clauses",
+        "operations/SLA_Classifications_Template"
+      ],
+      "forbidden_hits": [],
+      "citation_tags_count": 0,
+      "zero_citation_ok": true,
+      "trust_score_pct": 0.0,
+      "verdict": "UNVERIFIED_OPEN_WORLD",
+      "gap_reason": "LOW_CONFIDENCE",
+      "verdict_display": "UNVERIFIED_OPEN_WORLD (LOW_CONFIDENCE)",
+      "total_ms": 1056.3,
+      "stage_timings_ms": {
+        "rewrite": 0.8,
+        "retrieve": 0.0,
+        "rerank": 611.7,
+        "generate": 564.6,
+        "verify": 0.0,
+        "self_correct": 0.0,
+        "total": 1056.3
+      },
+      "draft_preview": "\u26a0\ufe0f Notice: The provided documentation does not contain sufficient information to answer this inquiry. The following response is generated using open-world general knowledge and is not verified against your document vault.\n\nThe standard adult dosage of ibuprofen for mild to moderate pain and fever is typically **200 mg to 400 mg** taken every **4 to 6 hours** as needed.\n\nKey guidelines include:\n*  "
+    }
+  ]
+}

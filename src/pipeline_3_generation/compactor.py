@@ -33,7 +33,9 @@ r"""
      * Preserves exact coordinate breadcrumbs at the head of every compacted passage.
    - Adaptive Token Budget Bounding:
      * Approximates token counts dynamically using BPE/word estimators.
-     * Enforces aggregate token budget ceilings (1,500 - 2,000 tokens) across all passages.
+     * Enforces aggregate token budget ceilings (default 1,800 tokens for single-doc queries,
+       scaling dynamically up to 2,800 tokens when `is_comparative_or_multi_entity_query` is True)
+       across all passages so dual-paper comparisons retain core sections from both sources.
      * Employs tight-window compaction on boundary candidates to preserve evidence without
        dropping citations or exceeding provider TPM limits.
 
@@ -56,9 +58,11 @@ from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
 
 from src.common.config import config
 from src.common.schemas import RetrievalCandidate
+from src.pipeline_2_retrieval.fusion import is_comparative_or_multi_entity_query
 
 DEFAULT_MAX_COMPACT_CHARS = 4000
 DEFAULT_MAX_TOKEN_BUDGET = 1800
+COMPARATIVE_MAX_TOKEN_BUDGET = 2800
 
 
 class ContextCompactor:
@@ -244,6 +248,42 @@ class ContextCompactor:
 
         return candidate.model_copy(update={"text": compacted_text})
 
+    _ENTITY_IGNORE = {
+        "What", "How", "Why", "When", "Where", "Who", "Which", "Whose",
+        "Can", "Could", "Would", "Should", "Will", "Do", "Does", "Did",
+        "Is", "Are", "Was", "Were", "Compare", "Explain", "Describe",
+        "List", "Show", "Tell", "The", "A", "An", "In", "On", "For", "Between",
+    }
+
+    def resolve_token_budget(
+        self,
+        query: str,
+        contexts: List[RetrievalCandidate],
+        max_token_budget: int = DEFAULT_MAX_TOKEN_BUDGET,
+    ) -> int:
+        """Resolve effective token ceiling, scaling up to 2800 tokens for comparative/multi-entity queries."""
+        if max_token_budget != DEFAULT_MAX_TOKEN_BUDGET:
+            return max_token_budget
+
+        query_lower = (query or "").lower()
+        distinct_docs = {c.doc_id for c in contexts if getattr(c, "doc_id", None)}
+        matched_entities = [
+            d for d in distinct_docs
+            if any(tok in query_lower for tok in re.findall(r"[a-zA-Z0-9_-]{3,}", d.lower()))
+        ]
+        if len(matched_entities) < 2:
+            cap_entities = re.findall(
+                r"\b(?:[A-Z][a-z0-9]+(?:-[A-Z0-9][a-zA-Z0-9]*)*|[A-Z][A-Za-z0-9]*-[A-Z0-9][a-zA-Z0-9]*)\b",
+                query or "",
+            )
+            filtered_caps = list(dict.fromkeys(e for e in cap_entities if e not in self._ENTITY_IGNORE))
+            if len(filtered_caps) >= 2:
+                matched_entities = filtered_caps
+
+        if is_comparative_or_multi_entity_query(query, matched_entities=matched_entities):
+            return COMPARATIVE_MAX_TOKEN_BUDGET
+        return max_token_budget
+
     def compact_contexts(
         self,
         query: str,
@@ -257,13 +297,20 @@ class ContextCompactor:
             query: Target query string.
             contexts: List of candidate retrieval models.
             max_total_chars: Maximum character budget across all formatted candidates.
-            max_token_budget: Maximum token ceiling across all candidates (default 1800, max 2000).
+            max_token_budget: Maximum token ceiling across all candidates (default 1800, scaling to 2800 for comparative).
 
         Returns:
             List of compacted RetrievalCandidate objects fitting within token and character budgets.
         """
         if not contexts:
             return []
+
+        effective_token_budget = self.resolve_token_budget(query, contexts, max_token_budget=max_token_budget)
+        effective_max_chars = (
+            max(max_total_chars, effective_token_budget * 4)
+            if (effective_token_budget > DEFAULT_MAX_TOKEN_BUDGET and max_total_chars == DEFAULT_MAX_COMPACT_CHARS)
+            else max_total_chars
+        )
 
         compacted_list: List[RetrievalCandidate] = []
         current_chars = 0
@@ -275,7 +322,7 @@ class ContextCompactor:
             cand_tok = self.estimate_tokens(compacted.text)
 
             # Check if adding this candidate exceeds budget
-            if current_tokens + cand_tok > max_token_budget or current_chars + cand_len > max_total_chars:
+            if current_tokens + cand_tok > effective_token_budget or current_chars + cand_len > effective_max_chars:
                 if idx > 2:
                     break
                 else:
@@ -283,7 +330,7 @@ class ContextCompactor:
                     tight_cand = self.compact_candidate(query, candidate, tight=True)
                     t_len = len(tight_cand.text)
                     t_tok = self.estimate_tokens(tight_cand.text)
-                    if (current_tokens + t_tok <= max_token_budget and current_chars + t_len <= max_total_chars) or idx == 1:
+                    if (current_tokens + t_tok <= effective_token_budget and current_chars + t_len <= effective_max_chars) or idx == 1:
                         compacted_list.append(tight_cand)
                         current_chars += t_len
                         current_tokens += t_tok

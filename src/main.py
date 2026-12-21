@@ -24,8 +24,12 @@ r"""
        yields an uninformative refusal. Generates disclaimed parametric answers and marks reports
        as unverified (Trust Score 0.0).
    - Incremental & Recursive Ingestion Flow:
+     * Maintains persistent `active_source_dir` in `data/processed/vault_state.json`.
+     * Supports dynamic folder switching (`clear_previous=True`) wiping stale Qdrant chunks,
+       BM25 indexes, and DuckDB tables before ingesting the new target directory.
      * Recursively traverses subfolders across supported formats (PDF, CSV, XLSX, TXT, PNG).
      * Registers structured tabular files into in-process DuckDB tables.
+     * Tracks full per-document `source_path` lineage for provenance and API reflection.
      * Inspects `IngestionManifest`: skips unchanged files based on SHA-256 fingerprinting and parser version.
      * Dynamic Cache Invalidation: invalidates stale cache when parser version evolves or when
        `data/processed/ingestion_manifest.json` is reset/deleted, clearing stale Qdrant points.
@@ -37,15 +41,21 @@ r"""
      * If ungrounded or contradictory claims exist: executes 1-pass automated self-correction.
      * Enriches report with exact physical PDF bounding boxes and table lineage.
 
+   - Output & Stage Latency Tracing:
+     * Measures `rewrite`, `retrieve`, `rerank`, `generate`, `verify`, `self_correct`, and `total`
+       using `time.perf_counter()`, attaches `stage_timings_ms` to `TrustAuditReport`, and emits
+       a compact `[Trace]` summary line.
+
 4. OUTPUT (OP):
    - TrustAuditReport: Strictly typed Pydantic audit report containing draft text,
      faithfulness score, per-claim NLI audits, automated safety gate action, grounding_mode
-     (CLOSED_WORLD or OPEN_WORLD_FALLBACK), trust_score, verdict, and provenance_map.
+     (CLOSED_WORLD or OPEN_WORLD_FALLBACK), trust_score, verdict, provenance_map, and stage_timings_ms.
 
 5. LIBRARIES & DEPENDENCIES:
    - concurrent.futures: Parallel dense/sparse execution.
    - pathlib.Path: File operations and recursive directory traversal.
    - re: Regex pattern matching and alias extraction.
+   - threading, time: Thread-safe stage timing accumulation and `perf_counter()` telemetry.
    - sklearn.feature_extraction.text (ENGLISH_STOP_WORDS): Standard NLP stop words.
    - src.common.config, src.common.schemas: Configurations and schemas.
    - src.pipeline_1_ingestion.*, src.pipeline_2_retrieval.*,
@@ -55,8 +65,12 @@ r"""
 """
 
 import concurrent.futures
+import json
+import os
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
 
@@ -104,6 +118,7 @@ class TrustRAGPipeline:
         qdrant_path: Optional[str] = None,
         manifest: Optional[IngestionManifest] = None,
         db_repo: Optional[DatabaseRepository] = None,
+        vault_state_path: Optional[Union[str, Path]] = None,
     ) -> None:
         """Initialize all pipeline components and models.
 
@@ -113,9 +128,12 @@ class TrustRAGPipeline:
             qdrant_path: Optional on-disk directory path for local Qdrant storage (default: 'data/qdrant_db').
             manifest: Optional IngestionManifest instance for incremental tracking.
             db_repo: Optional DatabaseRepository instance for chat session persistence.
+            vault_state_path: Optional path to persist active vault source directory JSON.
         """
         # Pipeline 1: Ingestion & Storage
         self.manifest = manifest or IngestionManifest()
+        self.vault_state_path = Path(vault_state_path) if vault_state_path else Path("data/processed/vault_state.json")
+        self.active_source_dir: Path = self._load_vault_state()
         self.embedder = DualEmbedder()
         self.local_store = LocalStore(
             location=qdrant_location,
@@ -126,6 +144,9 @@ class TrustRAGPipeline:
         self.child_chunk_map: Dict[str, ChildChunk] = {}
         self.known_doc_ids: Set[str] = set()
         self.doc_entity_map: Dict[str, str] = {}
+        self.doc_source_paths: Dict[str, str] = {}
+        self.last_indexed_file_count: int = 0
+        self.last_scanned_file_count: int = 0
         self.last_retrieved_contexts: List[RetrievalCandidate] = []
 
         # Tabular Store & Relational Engine (DuckDB in-process tabular execution)
@@ -170,6 +191,36 @@ class TrustRAGPipeline:
         self.tracer = global_tracer
         self.last_trace: List[Dict[str, Any]] = []
         self.startup_trace: List[Dict[str, Any]] = []
+        self.last_stage_timings_ms: Dict[str, float] = {}
+        self._timing_lock = threading.Lock()
+        self._pending_conv_rewrite_ms: float = 0.0
+        self._stage_query_rewrite_ms: float = 0.0
+        self._stage_rerank_ms: float = 0.0
+
+    def _load_vault_state(self) -> Path:
+        """Load last active source directory from persistent vault state if valid."""
+        default_dir = Path(getattr(config.ingestion, "raw_dir", "data/raw"))
+        if self.vault_state_path.is_file():
+            try:
+                with open(self.vault_state_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                saved = data.get("active_source_dir")
+                if saved and Path(saved).exists() and Path(saved).is_dir():
+                    return Path(saved)
+            except Exception:
+                pass
+        return default_dir
+
+    def _save_vault_state(self, source_dir: Path) -> None:
+        """Persist active source directory atomically to vault_state.json."""
+        try:
+            self.vault_state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.vault_state_path.with_suffix(".json.tmp")
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump({"active_source_dir": str(source_dir)}, f, indent=2)
+            os.replace(tmp_path, self.vault_state_path)
+        except Exception as e:
+            print(f"[VaultState] Warning: Failed to persist active directory state: {e}")
 
     def _extract_entity_aliases(self, pages: List[Dict], assigned_doc_id: str) -> List[str]:
         """Extract candidate entity identifiers and document aliases using domain-agnostic NLP filtering."""
@@ -359,6 +410,7 @@ class TrustRAGPipeline:
 
         self.all_child_chunks.extend(children)
         self.known_doc_ids.add(assigned_doc_id)
+        self.doc_source_paths[assigned_doc_id] = str(path.resolve())
 
         # Step 4: Index into Qdrant & Parent Cache
         self.local_store.upsert(children, parents=parents)
@@ -401,28 +453,78 @@ class TrustRAGPipeline:
 
     def ingest_directory(
         self,
-        raw_dir: str = "data/raw",
+        directory_path: Optional[Union[str, Path]] = None,
         supported_extensions: Optional[Set[str]] = None,
         force_reindex: bool = False,
+        clear_previous: bool = False,
         user_id: Optional[str] = None,
         thread_id: Optional[str] = None,
+        raw_dir: Optional[Union[str, Path]] = None,
     ) -> List[ChildChunk]:
-        """Recursively discover and ingest all supported document files across subfolders in raw_dir with tenant scoping.
+        """Recursively discover and ingest all supported document files across subfolders in directory_path with tenant scoping.
 
         Args:
-            raw_dir: Path to base raw data directory.
+            directory_path: Target directory path (defaults to active_source_dir if omitted).
             supported_extensions: Optional set of allowed file extensions.
             force_reindex: If True, bypass manifest and re-index all files.
+            clear_previous: If True and switching to a different folder, clear stale chunks, BM25, and DuckDB tables.
             user_id: Optional tenant user_id.
             thread_id: Optional tenant thread_id.
+            raw_dir: Backward-compatible alias for directory_path.
 
         Returns:
             List of all indexed ChildChunk models.
         """
+        target_raw = directory_path if directory_path is not None else raw_dir
+        if target_raw is None:
+            target_raw = self.active_source_dir
+
+        if not str(target_raw).strip():
+            raise ValueError("Source directory path cannot be empty.")
+
+        target_path = Path(target_raw).expanduser()
+        if not target_path.exists():
+            raise FileNotFoundError(f"Source directory does not exist: {target_path}")
+        if not target_path.is_dir():
+            raise ValueError(f"Source path is not a directory: {target_path}")
+        if not os.access(target_path, os.R_OK):
+            raise ValueError(f"Source directory is not readable: {target_path}")
+
+        try:
+            is_different_folder = self.active_source_dir.resolve() != target_path.resolve()
+        except Exception:
+            is_different_folder = str(self.active_source_dir) != str(target_path)
+
+        if clear_previous and is_different_folder:
+            print(f"[Ingestion] Switching vault directory from '{self.active_source_dir}' to '{target_path}'; clearing previous index state.")
+            for old_doc_id in list(self.known_doc_ids):
+                self.local_store.delete_document(old_doc_id, user_id=user_id, thread_id=thread_id)
+            if hasattr(self.local_store, "_parent_store"):
+                self.local_store._parent_store.clear()
+            self.all_child_chunks.clear()
+            self.child_chunk_map.clear()
+            self.known_doc_ids.clear()
+            self.doc_entity_map.clear()
+            self.doc_source_paths.clear()
+            self.last_retrieved_contexts = []
+            self.bm25_searcher = None
+            if hasattr(self, "tabular_store") and self.tabular_store is not None:
+                self.tabular_store.close()
+            self.tabular_store = TabularStore()
+            if hasattr(self, "tabular_engine") and self.tabular_engine is not None:
+                self.tabular_engine.tabular_store = self.tabular_store
+                self.tabular_engine.last_sql = None
+                self.tabular_engine.last_rows = []
+            if user_id is None or user_id == "default_user":
+                self.manifest.invalidate()
+
+        self.active_source_dir = target_path
+        self._save_vault_state(target_path)
+
         exts = supported_extensions or set(config.ingestion.supported_extensions)
         with self.tracer.trace_step("Document Discovery", "src/pipeline_1_ingestion/reader.py", "discover_raw_documents"):
-            discovered = discover_raw_documents(raw_dir=raw_dir, supported_extensions=exts)
-        print(f"[Ingestion] Discovered {len(discovered)} document(s) across subfolders in '{raw_dir}'.")
+            discovered = discover_raw_documents(raw_dir=str(target_path), supported_extensions=exts)
+        print(f"[Ingestion] Discovered {len(discovered)} document(s) across subfolders in '{target_path}'.")
 
         if force_reindex:
             print("[Ingestion] Force re-index requested: invalidating manifest cache.")
@@ -430,6 +532,7 @@ class TrustRAGPipeline:
             self.all_child_chunks.clear()
             self.child_chunk_map.clear()
             self.known_doc_ids.clear()
+            self.doc_source_paths.clear()
 
         all_indexed: List[ChildChunk] = []
         indexed_count = 0
@@ -437,6 +540,7 @@ class TrustRAGPipeline:
 
         for file_path, doc_id, rel_str, folders in discovered:
             if file_path.suffix.lower() in exts:
+                self.doc_source_paths[doc_id] = str(file_path.resolve())
                 # Ensure tabular file is registered in DuckDB in-memory store
                 if file_path.suffix.lower() in (".csv", ".tsv", ".xlsx", ".xls"):
                     try:
@@ -485,13 +589,18 @@ class TrustRAGPipeline:
                     indexed_count += 1
 
         # If any files were skipped or in-memory chunks are empty, hydrate from persistent vector store
-        if skipped_count > 0 or len(self.all_child_chunks) == 0:
+        if (skipped_count > 0 or len(self.all_child_chunks) == 0) and not (clear_previous and is_different_folder and len(discovered) == 0):
             stored_chunks = self.local_store.load_all_child_chunks(user_id=user_id, thread_id=thread_id)
             if stored_chunks:
                 self.all_child_chunks = stored_chunks
                 self.child_chunk_map = {c.chunk_id: c for c in stored_chunks}
                 for c in stored_chunks:
                     self.known_doc_ids.add(c.doc_id)
+                    if c.doc_id not in self.doc_source_paths:
+                        if c.relative_path:
+                            self.doc_source_paths[c.doc_id] = str((target_path / c.relative_path).resolve())
+                        else:
+                            self.doc_source_paths[c.doc_id] = c.doc_id
                 if self.bm25_searcher is None:
                     self.bm25_searcher = BM25Searcher(stored_chunks)
                 else:
@@ -500,6 +609,8 @@ class TrustRAGPipeline:
         elif self.bm25_searcher is None and len(self.all_child_chunks) > 0:
             self.bm25_searcher = BM25Searcher(self.all_child_chunks)
 
+        self.last_indexed_file_count = indexed_count
+        self.last_scanned_file_count = len(discovered)
         print(f"[Ingestion] Ingestion summary: {len(discovered)} scanned, {indexed_count} indexed/re-indexed, {skipped_count} unchanged.")
         self.startup_trace = self.tracer.get_trace()
         return all_indexed
@@ -570,6 +681,7 @@ class TrustRAGPipeline:
         """
         top_k_dense = config.retrieval.top_k_dense
         with self.tracer.trace_step("Query Analysis", "src/pipeline_2_retrieval/rewriter.py", "rewrite_query"):
+            t_qrw = time.perf_counter()
             doc_filter, matched_entities = self.rewriter.extract_doc_filter(
                 user_query,
                 list(self.known_doc_ids),
@@ -577,6 +689,8 @@ class TrustRAGPipeline:
             )
             clean_query = self.rewriter.transform(user_query, entities_to_strip=matched_entities)
             query_tokens = [t.lower() for t in clean_query.split() if t.strip()]
+            with self._timing_lock:
+                self._stage_query_rewrite_ms += (time.perf_counter() - t_qrw) * 1000.0
 
         dense_results: List[Tuple[str, int, float]] = []
         sparse_results: List[Tuple[str, int, float]] = []
@@ -619,7 +733,8 @@ class TrustRAGPipeline:
             candidate_cids = [cid for cid, _ in fused_candidates]
 
         with self.tracer.trace_step("Reranking", "src/pipeline_2_retrieval/reranker.py", "rerank"):
-            return self.reranker.rerank_and_resolve(
+            t_rerank = time.perf_counter()
+            reranked = self.reranker.rerank_and_resolve(
                 query=clean_query,
                 candidate_child_ids=candidate_cids,
                 child_chunk_map=self.child_chunk_map,
@@ -630,6 +745,9 @@ class TrustRAGPipeline:
                 user_id=user_id,
                 thread_id=thread_id,
             )
+            with self._timing_lock:
+                self._stage_rerank_ms += (time.perf_counter() - t_rerank) * 1000.0
+            return reranked
 
     def retrieve(
         self,
@@ -651,7 +769,10 @@ class TrustRAGPipeline:
             return []
 
         # 1. Multi-Faceted Query Decomposition
+        t_decomp = time.perf_counter()
         sub_queries = self.decomposer.decompose(user_query)
+        with self._timing_lock:
+            self._stage_query_rewrite_ms += (time.perf_counter() - t_decomp) * 1000.0
         top_k_dense = config.retrieval.top_k_dense
         top_k_rerank = config.retrieval.top_k_rerank
         max_per_doc = config.retrieval.max_chunks_per_doc or 3
@@ -715,12 +836,15 @@ class TrustRAGPipeline:
             return merged_candidates[:top_k_rerank]
 
         with self.tracer.trace_step("Query Analysis", "src/pipeline_2_retrieval/rewriter.py", "rewrite_query"):
+            t_qrw = time.perf_counter()
             doc_filter, matched_entities = self.rewriter.extract_doc_filter(
                 user_query,
                 list(self.known_doc_ids),
                 doc_entity_map=self.doc_entity_map,
             )
             clean_query = self.rewriter.transform(user_query, entities_to_strip=matched_entities)
+            with self._timing_lock:
+                self._stage_query_rewrite_ms += (time.perf_counter() - t_qrw) * 1000.0
 
         is_comp = is_comparative_or_multi_entity_query(user_query, matched_entities=matched_entities)
         # Check tabular intent first (if pure relational tabular query, execute directly)
@@ -776,6 +900,7 @@ class TrustRAGPipeline:
 
             # Cross-Encoder Reranking and Neighbor Expansion
             with self.tracer.trace_step("Reranking", "src/pipeline_2_retrieval/reranker.py", "rerank"):
+                t_rerank = time.perf_counter()
                 narrative_candidates = self.reranker.rerank_and_resolve(
                     query=clean_query,
                     candidate_child_ids=candidate_cids,
@@ -787,6 +912,8 @@ class TrustRAGPipeline:
                     user_id=user_id,
                     thread_id=thread_id,
                 )
+                with self._timing_lock:
+                    self._stage_rerank_ms += (time.perf_counter() - t_rerank) * 1000.0
 
         # Merge candidates: tabular candidates + narrative candidates
         if deduped_tabular and narrative_candidates:
@@ -799,6 +926,42 @@ class TrustRAGPipeline:
         else:
             self.last_route = "Hybrid Narrative"
             return narrative_candidates
+
+    def _finalize_stage_timings(
+        self,
+        report: TrustAuditReport,
+        rewrite_ms: float,
+        retrieve_ms: float,
+        rerank_ms: float,
+        generate_ms: float,
+        verify_ms: float,
+        self_correct_ms: float,
+        total_ms: float,
+    ) -> TrustAuditReport:
+        """Attach rounded stage_timings_ms to TrustAuditReport and print compact [Trace] summary."""
+        stage_timings_ms: Dict[str, float] = {
+            "rewrite": round(float(rewrite_ms), 1),
+            "retrieve": round(float(retrieve_ms), 1),
+            "rerank": round(float(rerank_ms), 1),
+            "generate": round(float(generate_ms), 1),
+            "verify": round(float(verify_ms), 1),
+            "self_correct": round(float(self_correct_ms), 1),
+            "total": round(float(total_ms), 1),
+        }
+        report.stage_timings_ms = stage_timings_ms
+        self.last_stage_timings_ms = stage_timings_ms
+        self.last_trace = self.tracer.get_trace()
+        print(
+            "[Trace] "
+            f"rewrite={stage_timings_ms['rewrite']:.1f}ms "
+            f"retrieve={stage_timings_ms['retrieve']:.1f}ms "
+            f"rerank={stage_timings_ms['rerank']:.1f}ms "
+            f"generate={stage_timings_ms['generate']:.1f}ms "
+            f"verify={stage_timings_ms['verify']:.1f}ms "
+            f"self_correct={stage_timings_ms['self_correct']:.1f}ms "
+            f"total={stage_timings_ms['total']:.1f}ms"
+        )
+        return report
 
     def ask(
         self,
@@ -814,8 +977,14 @@ class TrustRAGPipeline:
             thread_id: Optional session thread identifier for isolation.
 
         Returns:
-            TrustAuditReport containing draft text, per-claim audits, and safety action.
+            TrustAuditReport containing draft text, per-claim audits, safety action, and stage_timings_ms.
         """
+        t_total_start = time.perf_counter()
+        conv_rewrite_ms = float(getattr(self, "_pending_conv_rewrite_ms", 0.0) or 0.0)
+        self._pending_conv_rewrite_ms = 0.0
+        self._stage_query_rewrite_ms = 0.0
+        self._stage_rerank_ms = 0.0
+
         self.tracer.clear()
 
         # Turn-level state isolation: reset tabular engine state and route for this query
@@ -825,8 +994,7 @@ class TrustRAGPipeline:
         self.last_route = "Hybrid Narrative"
 
         if not user_query or not user_query.strip():
-            self.last_trace = self.tracer.get_trace()
-            return TrustAuditReport(
+            empty_report = TrustAuditReport(
                 draft_text="",
                 faithfulness_score=1.0,
                 has_contradiction=False,
@@ -837,16 +1005,34 @@ class TrustRAGPipeline:
                 verdict="PASS",
                 source_attribution="EMPTY_QUERY",
             )
+            return self._finalize_stage_timings(
+                empty_report,
+                rewrite_ms=conv_rewrite_ms,
+                retrieve_ms=0.0,
+                rerank_ms=0.0,
+                generate_ms=0.0,
+                verify_ms=0.0,
+                self_correct_ms=0.0,
+                total_ms=(time.perf_counter() - t_total_start) * 1000.0 + conv_rewrite_ms,
+            )
 
         # 1. Execute Unified Retrieval (Tabular + Narrative Fusion with Sub-Query Decomp)
+        t_retrieve_start = time.perf_counter()
         top_contexts = self.retrieve(user_query, user_id=user_id, thread_id=thread_id)
+        retrieve_wall_ms = (time.perf_counter() - t_retrieve_start) * 1000.0
         self.last_retrieved_contexts = top_contexts
+
+        rewrite_ms = conv_rewrite_ms + self._stage_query_rewrite_ms
+        rerank_ms = self._stage_rerank_ms
+        retrieve_ms = max(0.0, retrieve_wall_ms - min(self._stage_query_rewrite_ms + rerank_ms, retrieve_wall_ms))
 
         # Dynamic Knowledge Gap Detection & Dual-Mode Routing
         gap_detected, gap_reason = self.gap_detector.detect_gap(user_query, top_contexts)
 
         draft_text = ""
+        generate_ms = 0.0
         if not gap_detected:
+            t_gen_start = time.perf_counter()
             # 2. Taxonomy-Strict Prompt Construction & Context Compaction
             with self.tracer.trace_step("Context Compaction", "src/pipeline_3_generation/compaction.py", "compact"):
                 prompt = build_rag_prompt(query=user_query.strip(), contexts=top_contexts)
@@ -859,11 +1045,14 @@ class TrustRAGPipeline:
             if self.gap_detector.is_refusal_response(draft_text):
                 gap_detected = True
                 gap_reason = "CLOSED_WORLD_REFUSAL"
+            generate_ms += (time.perf_counter() - t_gen_start) * 1000.0
 
         if gap_detected:
             # Open-World Fallback Mode
+            t_ow_start = time.perf_counter()
             with self.tracer.trace_step("Open-World Generation", "src/pipeline_3_generation/generator.py", "generate_open_world"):
                 open_world_draft = self.generator.generate_open_world(user_query)
+            generate_ms += (time.perf_counter() - t_ow_start) * 1000.0
 
             audit_report = TrustAuditReport(
                 draft_text=open_world_draft,
@@ -877,26 +1066,32 @@ class TrustRAGPipeline:
                 source_attribution="OPEN_WORLD_GENERAL_KNOWLEDGE",
                 gap_reason=gap_reason,
             )
-            self.last_trace = self.tracer.get_trace()
-            return audit_report
+            return self._finalize_stage_timings(
+                audit_report,
+                rewrite_ms=rewrite_ms,
+                retrieve_ms=retrieve_ms,
+                rerank_ms=rerank_ms,
+                generate_ms=generate_ms,
+                verify_ms=0.0,
+                self_correct_ms=0.0,
+                total_ms=(time.perf_counter() - t_total_start) * 1000.0 + conv_rewrite_ms,
+            )
 
-        # 4. Citation Parsing & Boundary Validation (with Unicode normalization)
+        # 4-7. Citation Validation, Claim Extraction, Premise Mapping & NLI Adjudication
+        t_verify_start = time.perf_counter()
         generated_draft = validate_and_parse_citations(
             draft_text=draft_text,
             max_valid_doc_id=len(top_contexts),
         )
 
-        # 5. Section-Anchored Atomic Claim Decomposition
         default_section = top_contexts[0].section_name if top_contexts else None
         claims = self.claim_extractor.extract_claims(generated_draft, default_section=default_section)
 
-        # 6. Premise Mapping (providing candidate models with full parent context and document metadata)
         context_map: Dict[str, Any] = {
             f"Doc-{idx}": context
             for idx, context in enumerate(top_contexts, start=1)
         }
 
-        # 7. NLI Auditing and Adjudication (with fixed citation-to-premise routing)
         with self.tracer.trace_step("NLI Verification", "src/pipeline_4_verification/adjudicator.py", "verify"):
             audit_report = self.adjudicator.verify(
                 claims=claims,
@@ -905,8 +1100,10 @@ class TrustRAGPipeline:
                 draft_text=draft_text,
                 contexts=top_contexts,
             )
+        verify_ms = (time.perf_counter() - t_verify_start) * 1000.0
 
         # 8. Automated Self-Correction Rewrite Loop (1-pass) with Selective Claim Pruning
+        t_correct_start = time.perf_counter()
         audit_report = self.corrector.correct(
             query=user_query,
             draft_text=draft_text,
@@ -919,11 +1116,14 @@ class TrustRAGPipeline:
             context_map=context_map,
             default_section=default_section,
         )
+        self_correct_ms = (time.perf_counter() - t_correct_start) * 1000.0
 
         # Check if corrected draft is an uninformative refusal response
         if self.gap_detector.is_refusal_response(audit_report.draft_text):
+            t_ow_post = time.perf_counter()
             with self.tracer.trace_step("Open-World Generation", "src/pipeline_3_generation/generator.py", "generate_open_world"):
                 open_world_draft = self.generator.generate_open_world(user_query)
+            generate_ms += (time.perf_counter() - t_ow_post) * 1000.0
             audit_report = TrustAuditReport(
                 draft_text=open_world_draft,
                 faithfulness_score=0.0,
@@ -936,8 +1136,16 @@ class TrustRAGPipeline:
                 source_attribution="OPEN_WORLD_GENERAL_KNOWLEDGE",
                 gap_reason="CLOSED_WORLD_REFUSAL",
             )
-            self.last_trace = self.tracer.get_trace()
-            return audit_report
+            return self._finalize_stage_timings(
+                audit_report,
+                rewrite_ms=rewrite_ms,
+                retrieve_ms=retrieve_ms,
+                rerank_ms=rerank_ms,
+                generate_ms=generate_ms,
+                verify_ms=verify_ms,
+                self_correct_ms=self_correct_ms,
+                total_ms=(time.perf_counter() - t_total_start) * 1000.0 + conv_rewrite_ms,
+            )
 
         # 9. Enrich Audit Report with Exact Provenance Lineage Coordinates
         provenance_map: Dict[str, ProvenanceCoordinate] = {}
@@ -970,8 +1178,16 @@ class TrustRAGPipeline:
             audit_report.sql_query = None
             audit_report.tabular_results = None
 
-        self.last_trace = self.tracer.get_trace()
-        return audit_report
+        return self._finalize_stage_timings(
+            audit_report,
+            rewrite_ms=rewrite_ms,
+            retrieve_ms=retrieve_ms,
+            rerank_ms=rerank_ms,
+            generate_ms=generate_ms,
+            verify_ms=verify_ms,
+            self_correct_ms=self_correct_ms,
+            total_ms=(time.perf_counter() - t_total_start) * 1000.0 + conv_rewrite_ms,
+        )
 
     def chat(
         self,
@@ -1040,10 +1256,15 @@ class TrustRAGPipeline:
         )
 
         # 4. Invoke ConversationalQueryRewriter to produce standalone search query
+        t_conv_rw = time.perf_counter()
         standalone_query = self.conversational_rewriter.rewrite_query(user_query, chat_history)
+        self._pending_conv_rewrite_ms = (time.perf_counter() - t_conv_rw) * 1000.0
 
         # 5. Execute unified retrieval, prompt construction, and verification via ask()
-        report = self.ask(standalone_query, user_id=clean_user_id, thread_id=clean_thread_id)
+        try:
+            report = self.ask(standalone_query, user_id=clean_user_id, thread_id=clean_thread_id)
+        finally:
+            self._pending_conv_rewrite_ms = 0.0
 
         # 6. Log final assistant response and its full audit report into database ledger
         self.db_repo.add_message(

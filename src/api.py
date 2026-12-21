@@ -17,13 +17,16 @@ r"""
      * DELETE /api/threads/{thread_id}: Delete a thread and its history.
      * GET /api/threads/{thread_id}/messages: Retrieve full message history with audits.
      * GET /api/history: Query parameter thread_id (defaults to "default_thread").
-     * GET /api/documents: Catalog reflection request.
-     * POST /api/documents/refresh: Manual re-sync of data directory.
+     * GET /api/documents: Catalog reflection request returning `active_source_dir` & `source_path`.
+     * POST /api/documents/refresh: Manual re-sync of active source directory.
+     * POST /api/vault/set-directory: Switch and ingest a dynamic local document vault folder.
      * GET /api/health: Health check probe.
 
 3. PROCESS UNDER THE HOOD:
    - Configures FastAPI with CORS middleware permitting frontend client origins.
-   - Lifespan context manager auto-indexes all documents in `data/` or `data/raw/` on startup.
+   - Lifespan context manager auto-indexes documents in `pipeline.active_source_dir` on startup.
+   - Supports runtime directory switching via `/api/vault/set-directory` with validation
+     (HTTP 400/404), optional stale index clearing, and persistent `vault_state.json`.
    - Serializes complete TrustAuditReport contract:
      * `answer`: Generated draft with citation pill markers [Doc-k].
      * `grounding_mode`: Lowercase "closed_world" vs. "open_world_fallback".
@@ -33,12 +36,12 @@ r"""
      * `verdict`: "PASS", "WARN", "FAIL", or "UNVERIFIED_OPEN_WORLD".
      * `contexts`: Retrieved candidate metadata (doc_id, page_number, score, breadcrumbs, snippet).
      * `audits`: Atomic claim NLI audits (claim_text, label, confidence, cited_doc_id, citations).
-     * `latency_breakdown`: Execution tracer stage latencies.
+     * `latency_breakdown` & `stage_timings_ms`: Execution tracer and per-stage millisecond timings.
      * `route`, `sql_query`, `tabular_results`: DuckDB relational routing artifacts.
 
 4. OUTPUT (OP):
    - JSON responses adhering to strict Pydantic API response models (ChatResponse,
-     DocumentListResponse, HealthResponse, ThreadCreateResponse, ThreadItem).
+     DocumentListResponse, VaultDirectoryResponse, HealthResponse, ThreadCreateResponse, ThreadItem).
 
 5. LIBRARIES & DEPENDENCIES:
    - fastapi, fastapi.middleware.cors, uvicorn, pydantic, uuid.
@@ -104,12 +107,12 @@ async def lifespan(app: FastAPI):
     if hasattr(pipeline, "db_repo") and pipeline.db_repo is not None:
         ensure_default_user(pipeline.db_repo)
 
-    raw_dir = Path("data") if Path("data").exists() else Path("data/raw")
+    raw_dir = getattr(pipeline, "active_source_dir", None) or (Path("data/raw") if Path("data/raw").exists() else Path("data"))
 
     print(f"[API Startup] Auto-indexing documents recursively from '{raw_dir}'...")
     try:
         pipeline.ingest_directory(
-            raw_dir=str(raw_dir),
+            directory_path=str(raw_dir),
             force_reindex=False,
             user_id="default_user",
             thread_id=None,
@@ -203,6 +206,7 @@ class ChatResponse(BaseModel):
     contexts: List[ContextItem] = Field(default_factory=list)
     audits: List[ClaimAuditItem] = Field(default_factory=list)
     latency_breakdown: Dict[str, float] = Field(default_factory=dict)
+    stage_timings_ms: Dict[str, float] = Field(default_factory=dict)
 
     # Backward compatibility and observability console support
     trust_verdict: str
@@ -220,9 +224,31 @@ class UploadResponse(BaseModel):
     doc_id: str
 
 
+class DocumentMetadataItem(BaseModel):
+    doc_id: str
+    source_path: str
+
+
 class DocumentListResponse(BaseModel):
     documents: List[str]
     tables: List[str]
+    active_source_dir: str = "data/raw"
+    document_details: List[DocumentMetadataItem] = Field(default_factory=list)
+    source_paths: Dict[str, str] = Field(default_factory=dict)
+
+
+class VaultDirectoryRequest(BaseModel):
+    directory_path: str = Field(..., description="Target local folder path for Document Vault ingestion")
+    force_reindex: bool = Field(False, description="Bypass manifest cache and force re-indexing")
+    clear_previous: bool = Field(True, description="Clear previous folder chunks and DuckDB tables when switching folders")
+
+
+class VaultDirectoryResponse(BaseModel):
+    status: str = "ok"
+    active_source_dir: str
+    indexed_files: int
+    documents: List[str] = Field(default_factory=list)
+    tables: List[str] = Field(default_factory=list)
 
 
 class HealthResponse(BaseModel):
@@ -369,6 +395,12 @@ def _serialize_audit_report(
         sql_query = None
         tabular_results = None
 
+    stage_timings_ms = dict(
+        getattr(report, "stage_timings_ms", None)
+        or getattr(pipeline, "last_stage_timings_ms", None)
+        or {}
+    )
+
     return ChatResponse(
         answer=report.draft_text,
         grounding_mode=grounding_mode,
@@ -379,6 +411,7 @@ def _serialize_audit_report(
         contexts=contexts_list,
         audits=audits_list,
         latency_breakdown=latencies,
+        stage_timings_ms=stage_timings_ms,
         trust_verdict=verdict,
         claims=audits_list,
         provenance_map=serialized_prov,
@@ -403,29 +436,47 @@ def health_check() -> HealthResponse:
     )
 
 
-@app.get("/api/documents", response_model=DocumentListResponse)
-def list_documents() -> DocumentListResponse:
-    """Return catalog of currently indexed documents and registered DuckDB tables."""
-    pipeline = get_pipeline()
-    tables = []
+def _build_document_list_response(pipeline: TrustRAGPipeline) -> DocumentListResponse:
+    """Build catalog response including active_source_dir and per-document source_path metadata."""
+    tables: List[str] = []
     if hasattr(pipeline, "tabular_store") and pipeline.tabular_store is not None:
         tables = pipeline.tabular_store.get_table_names(user_id="default_user", thread_id=None)
 
+    docs = sorted(list(pipeline.known_doc_ids))
+    source_map = getattr(pipeline, "doc_source_paths", {}) or {}
+    active_dir = str(getattr(pipeline, "active_source_dir", Path("data/raw")))
+
+    details = [
+        DocumentMetadataItem(doc_id=doc_id, source_path=source_map.get(doc_id, doc_id))
+        for doc_id in docs
+    ]
+    source_paths = {doc_id: source_map.get(doc_id, doc_id) for doc_id in docs}
+
     return DocumentListResponse(
-        documents=sorted(list(pipeline.known_doc_ids)),
+        documents=docs,
         tables=sorted(tables),
+        active_source_dir=active_dir,
+        document_details=details,
+        source_paths=source_paths,
     )
+
+
+@app.get("/api/documents", response_model=DocumentListResponse)
+def list_documents() -> DocumentListResponse:
+    """Return catalog of currently indexed documents, source paths, active directory, and registered DuckDB tables."""
+    pipeline = get_pipeline()
+    return _build_document_list_response(pipeline)
 
 
 @app.post("/api/documents/refresh", response_model=DocumentListResponse)
 def refresh_documents() -> DocumentListResponse:
-    """Trigger manual re-sync and auto-indexing of data/raw directory, returning updated document and table catalogs."""
+    """Trigger manual re-sync and auto-indexing of active source directory, returning updated document and table catalogs."""
     pipeline = get_pipeline()
-    raw_dir = Path("data") if Path("data").exists() else Path("data/raw")
+    raw_dir = getattr(pipeline, "active_source_dir", None) or (Path("data/raw") if Path("data/raw").exists() else Path("data"))
 
     try:
         pipeline.ingest_directory(
-            raw_dir=str(raw_dir),
+            directory_path=str(raw_dir),
             force_reindex=False,
             user_id="default_user",
             thread_id=None,
@@ -433,11 +484,52 @@ def refresh_documents() -> DocumentListResponse:
     except Exception as e:
         print(f"[API Refresh] Warning during manual document refresh: {e}")
 
-    tables = []
+    return _build_document_list_response(pipeline)
+
+
+@app.post("/api/vault/set-directory", response_model=VaultDirectoryResponse)
+def set_vault_directory(request: VaultDirectoryRequest) -> VaultDirectoryResponse:
+    """Validate and switch the active Document Vault source directory, ingesting documents and DuckDB tables."""
+    raw_input = (request.directory_path or "").strip()
+    if not raw_input:
+        raise HTTPException(status_code=400, detail="directory_path cannot be empty.")
+
+    target_path = Path(raw_input).expanduser()
+    if not target_path.exists():
+        raise HTTPException(status_code=404, detail=f"Directory not found: {target_path}")
+    if not target_path.is_dir():
+        raise HTTPException(status_code=400, detail=f"Path is not a directory: {target_path}")
+
+    pipeline = get_pipeline()
+    try:
+        pipeline.ingest_directory(
+            directory_path=target_path,
+            force_reindex=request.force_reindex,
+            clear_previous=request.clear_previous,
+            user_id="default_user",
+            thread_id=None,
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except PermissionError as e:
+        raise HTTPException(status_code=400, detail=f"Directory is not readable: {e}")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to ingest directory '{target_path}': {e}")
+
+    tables: List[str] = []
     if hasattr(pipeline, "tabular_store") and pipeline.tabular_store is not None:
         tables = pipeline.tabular_store.get_table_names(user_id="default_user", thread_id=None)
 
-    return DocumentListResponse(
+    indexed_files = getattr(pipeline, "last_indexed_file_count", 0)
+    if indexed_files == 0:
+        indexed_files = getattr(pipeline, "last_scanned_file_count", len(pipeline.known_doc_ids))
+
+    return VaultDirectoryResponse(
+        status="ok",
+        active_source_dir=str(getattr(pipeline, "active_source_dir", target_path)),
+        indexed_files=int(indexed_files),
         documents=sorted(list(pipeline.known_doc_ids)),
         tables=sorted(tables),
     )
@@ -546,6 +638,7 @@ def get_thread_messages(thread_id: str) -> List[Dict[str, Any]]:
                 "audits": audit.get("audits", []),
                 "provenance_map": audit.get("provenance_map", {}),
                 "latency_breakdown": audit.get("latency_breakdown", {}),
+                "stage_timings_ms": audit.get("stage_timings_ms", {}),
                 "route": audit.get("route") or ("Open-World Fallback" if g_mode == "open_world_fallback" else "Hybrid Narrative"),
                 "sql_query": audit.get("sql_query") if audit.get("route") == "DuckDB SQL" else None,
                 "tabular_results": audit.get("tabular_results") if audit.get("route") == "DuckDB SQL" else None,
