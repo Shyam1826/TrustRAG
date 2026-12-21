@@ -520,3 +520,48 @@ def test_recursive_boundary_degradation_atomic_records():
     assert "Row 3: Application Name: Cyber Shield_88 | Tier: Tier 1 | Target Availability: 99.99% | Unit/Location: Singapore" in slices[2]
 
 
+def test_read_markdown_and_rtf_and_discovery(tmp_path):
+    """Verify .md heading preservation, .rtf control-word stripping, and default extension discovery."""
+    from src.pipeline_1_ingestion.discover import discover_raw_documents
+    from src.pipeline_1_ingestion.reader import read_document
+
+    md_path = tmp_path / "guide.md"
+    md_path.write_text("# Architecture Overview\n\n## Core Components\nSupports multi-format UTF-8 ingestion.\n", encoding="utf-8")
+
+    rtf_path = tmp_path / "memo.rtf"
+    rtf_content = (
+        r"{\rtf1\ansi\deff0"
+        r"{\fonttbl{\f0 Arial;}}"
+        r"{\*\generator TestGenerator;}"
+        r"\pard\b System Notice\b0\par "
+        r"Quarterly review completed \u8212? all checks passed.\par "
+        r"Copyright \'a9 2026.\par}"
+    )
+    rtf_path.write_text(rtf_content, encoding="utf-8")
+
+    txt_path = tmp_path / "notes.txt"
+    txt_path.write_text("Plain text record.", encoding="utf-8")
+
+    tsv_path = tmp_path / "metrics.tsv"
+    tsv_path.write_text("Item\tScore\nAlpha\t10\nBeta\t20\n", encoding="utf-8")
+
+    md_pages = read_document(md_path)
+    assert len(md_pages) == 1
+    assert "# Architecture Overview" in md_pages[0]["raw_text"]
+    assert "## Core Components" in md_pages[0]["raw_text"]
+
+    rtf_pages = read_document(rtf_path)
+    assert len(rtf_pages) == 1
+    rtf_text = rtf_pages[0]["raw_text"]
+    assert "System Notice" in rtf_text
+    assert "Quarterly review completed — all checks passed." in rtf_text
+    assert "Copyright © 2026." in rtf_text
+    assert "Arial" not in rtf_text
+    assert "TestGenerator" not in rtf_text
+    assert "\\par" not in rtf_text
+
+    discovered = discover_raw_documents(raw_dir=tmp_path)
+    discovered_names = {p.name for p, _, _, _ in discovered}
+    assert {"guide.md", "memo.rtf", "notes.txt", "metrics.tsv"}.issubset(discovered_names)
+
+

@@ -3,9 +3,9 @@ r"""
 1. PURPOSE & ROLE:
    - Module: tests/test_api_simple.py
    - Role: FastAPI integration and regression verification suite for TrustRAG API.
-   - Purpose: Verifies `/api/health`, `/api/upload`, `/api/chat`, `/api/history`, and
-     `/api/documents` endpoints, ensuring user-facing "Trust Score" metrics and
-     provenance coordinates are correctly formatted.
+   - Purpose: Verifies `/api/health`, `/api/upload`, `/api/chat`, `/api/history`,
+     `/api/documents`, and `/api/vault/set-directory` endpoints, ensuring user-facing
+     "Trust Score" metrics, dynamic vault switching, and provenance coordinates are correctly formatted.
 
 2. INPUT (IP):
    - Multipart file payloads and JSON chat request payloads.
@@ -32,8 +32,9 @@ import tempfile
 import pytest
 from fastapi.testclient import TestClient
 
-from src.api import app, set_pipeline
+from src.api import app, get_pipeline, set_pipeline
 from src.main import TrustRAGPipeline
+from src.pipeline_1_ingestion.manifest import IngestionManifest
 
 
 @pytest.fixture(scope="module")
@@ -112,7 +113,14 @@ def test_api_history_and_documents(client: TestClient):
     docs_data = docs_response.json()
     assert "documents" in docs_data
     assert "tables" in docs_data
+    assert "active_source_dir" in docs_data
+    assert "document_details" in docs_data
+    assert "source_paths" in docs_data
     assert "storage_spec" in docs_data["documents"]
+    assert any(
+        d["doc_id"] == "storage_spec" and isinstance(d["source_path"], str) and d["source_path"]
+        for d in docs_data["document_details"]
+    )
 
 
 def test_api_refresh_documents(client: TestClient):
@@ -169,3 +177,108 @@ def test_api_thread_lifecycle(client: TestClient):
     list_res_after = client.get("/api/threads")
     threads_after = list_res_after.json()
     assert not any(t["thread_id"] == th_id for t in threads_after)
+
+
+def test_api_vault_set_directory(tmp_path: Path):
+    """Verify /api/vault/set-directory validates paths, switches active vault directory, and persists vault_state.json."""
+    previous_pipeline = get_pipeline()
+    vault_state_file = tmp_path / "vault_state.json"
+    manifest_file = tmp_path / "ingestion_manifest.json"
+    isolated_pipeline = TrustRAGPipeline(
+        generator_type="mock",
+        qdrant_location=":memory:",
+        manifest=IngestionManifest(manifest_path=manifest_file),
+        vault_state_path=vault_state_file,
+    )
+    set_pipeline(isolated_pipeline)
+    local_client = TestClient(app)
+
+    try:
+        # 1. Invalid / missing directory returns 404
+        missing_res = local_client.post(
+            "/api/vault/set-directory",
+            json={"directory_path": str(tmp_path / "nonexistent_folder")},
+        )
+        assert missing_res.status_code == 404
+
+        # 2. Empty directory path returns 400
+        empty_res = local_client.post(
+            "/api/vault/set-directory",
+            json={"directory_path": "   "},
+        )
+        assert empty_res.status_code == 400
+
+        # 3. File path (not a directory) returns 400
+        sample_file = tmp_path / "not_a_dir.txt"
+        sample_file.write_text("dummy content", encoding="utf-8")
+        file_res = local_client.post(
+            "/api/vault/set-directory",
+            json={"directory_path": str(sample_file)},
+        )
+        assert file_res.status_code == 400
+
+        # 4. Valid Folder A with narrative doc + CSV
+        dir_a = tmp_path / "vault_a"
+        dir_a.mkdir()
+        (dir_a / "policy_alpha.txt").write_text(
+            "Alpha Policy: All enterprise backups require AES-256 encryption and 90-day retention.",
+            encoding="utf-8",
+        )
+        (dir_a / "metrics_a.csv").write_text("Service,Latency_Ms\nAuth,12\nSearch,25\n", encoding="utf-8")
+
+        res_a = local_client.post(
+            "/api/vault/set-directory",
+            json={"directory_path": str(dir_a), "clear_previous": True},
+        )
+        assert res_a.status_code == 200
+        data_a = res_a.json()
+        assert data_a["status"] == "ok"
+        assert data_a["active_source_dir"] == str(dir_a)
+        assert data_a["indexed_files"] == 2
+        assert "policy_alpha" in data_a["documents"]
+        assert len(data_a["tables"]) >= 1
+
+        # Verify vault_state.json persisted active_source_dir
+        assert vault_state_file.exists()
+        import json
+        saved_state = json.loads(vault_state_file.read_text(encoding="utf-8"))
+        assert saved_state["active_source_dir"] == str(dir_a)
+
+        # Verify GET /api/documents exposes active_source_dir and per-document source_path
+        catalog_a = local_client.get("/api/documents").json()
+        assert catalog_a["active_source_dir"] == str(dir_a)
+        assert str((dir_a / "policy_alpha.txt").resolve()) in catalog_a["source_paths"].values()
+
+        # 5. Switch to Folder B with clear_previous=True -> old docs and DuckDB tables cleared
+        dir_b = tmp_path / "vault_b"
+        dir_b.mkdir()
+        (dir_b / "spec_beta.txt").write_text(
+            "Beta Architecture: Supports distributed vector search across isolated clusters.",
+            encoding="utf-8",
+        )
+
+        res_b = local_client.post(
+            "/api/vault/set-directory",
+            json={"directory_path": str(dir_b), "clear_previous": True},
+        )
+        assert res_b.status_code == 200
+        data_b = res_b.json()
+        assert data_b["status"] == "ok"
+        assert data_b["active_source_dir"] == str(dir_b)
+        assert data_b["indexed_files"] == 1
+        assert "spec_beta" in data_b["documents"]
+        assert "policy_alpha" not in data_b["documents"]
+        assert data_b["tables"] == []
+
+        # 6. Restart remembers last selected directory from vault_state.json
+        restarted_pipeline = TrustRAGPipeline(
+            generator_type="mock",
+            qdrant_location=":memory:",
+            manifest=IngestionManifest(manifest_path=manifest_file),
+            vault_state_path=vault_state_file,
+        )
+        assert restarted_pipeline.active_source_dir == dir_b
+        restarted_pipeline.close()
+    finally:
+        isolated_pipeline.close()
+        set_pipeline(previous_pipeline)

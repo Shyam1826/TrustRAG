@@ -35,6 +35,7 @@ r"""
 
 4. OUTPUT (OP):
    - list[tuple[str, float]]: List of `(child_id, rrf_score)` candidate tuples.
+   - bool: Query intent and high-signal section detection flags (`is_comparative_or_multi_entity_query`, `is_overview_query`, `is_overview_chunk`).
    - Consumed by: `src/pipeline_2_retrieval/reranker.py` and `src/main.py`.
 
 5. LIBRARIES & DEPENDENCIES:
@@ -96,6 +97,39 @@ def is_comparative_or_multi_entity_query(
     if not query:
         return False
     return bool(_COMPARATIVE_QUERY_REGEX.search(query))
+
+
+_OVERVIEW_QUERY_REGEX = re.compile(
+    r"\b("
+    r"core\s+objectives?|primary\s+objectives?|main\s+objectives?|objectives?|"
+    r"overview|high[-\s]?level|summary|summarize|summarise|"
+    r"methodology|evaluation\s+methodology|architecture|framework|"
+    r"purpose|abstract|introduction|conclusion|key\s+contributions?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_OVERVIEW_CHUNK_REGEX = re.compile(
+    r"(?:"
+    r"\[Section:\s*[^\]]*(?:abstract|introduction|overview|objective|methodology|method|evaluation|conclusion|architecture|summary)[^\]]*\]"
+    r"|(?:^|\n)\s*(?:#{1,4}\s*)?(?:\d+(?:\.\d+)?\.?\s*)?(?:abstract|introduction|overview|core\s+objectives?|methodology|evaluation(?:\s+methodology)?|conclusion)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_overview_query(query: Optional[str]) -> bool:
+    """Detect broad conceptual, structural, or multi-document comparison queries."""
+    if not query:
+        return False
+    return bool(_OVERVIEW_QUERY_REGEX.search(query))
+
+
+def is_overview_chunk(text: Optional[str]) -> bool:
+    """Detect high-signal structural sections (Abstract, Introduction, Methodology, etc.)."""
+    if not text:
+        return False
+    return bool(_OVERVIEW_CHUNK_REGEX.search(text))
 
 
 def apply_rrf(

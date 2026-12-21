@@ -58,7 +58,10 @@ except ImportError:
 class IngestionConfig(BaseModel):
     """File ingestion and incremental manifest settings."""
     supported_extensions: List[str] = Field(
-        default_factory=lambda: [".pdf", ".docx", ".xlsx", ".xls", ".csv", ".txt", ".jpg", ".jpeg", ".png"]
+        default_factory=lambda: [
+            ".pdf", ".docx", ".xlsx", ".xls", ".csv", ".tsv",
+            ".txt", ".md", ".rtf", ".jpg", ".jpeg", ".png",
+        ]
     )
     manifest_path: str = "data/processed/ingestion_manifest.json"
 

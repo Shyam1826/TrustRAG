@@ -81,8 +81,12 @@ def test_build_rag_prompt_structure():
     assert "Strict Semantic Grounding & Closed-World Assumption" in prompt
     assert "Strict Attribute Isolation & Anti-Bundle Enforcement" in prompt
     assert "Strict Inventory & Entity Grounding" in prompt
+    assert "Structured & Readable Response" in prompt
+    assert "clean Markdown table" in prompt
     assert "ASCII Inline Citations" in prompt
+    assert "Clean Inline Citations" in prompt
     assert "Insufficient Evidence" in prompt
+    assert "NO Contradictory Trailing Refusals" in prompt
 
     # Assert query inclusion
     assert f"User Question: {query}" in prompt

@@ -90,19 +90,20 @@ class TabularStore:
 
     @staticmethod
     def normalize_column_headers(columns: List[Any]) -> List[str]:
-        """Normalize tabular column headers: strip trailing spaces, replace special characters with underscores, deduplicate.
-
-        Args:
-            columns: Iterable of raw column names.
-
-        Returns:
-            List of normalized, unique, valid SQL column identifiers.
-        """
+        """Normalize arbitrary column headers into unique, case-insensitive-safe SQL identifiers."""
         clean_cols: List[str] = []
-        seen: Dict[str, int] = {}
+        seen_lower: Dict[str, int] = {}
         for idx, col in enumerate(columns):
-            raw = str(col).strip() if col is not None else ""
-            if not raw or raw.startswith("Unnamed:"):
+            is_missing = col is None
+            if not is_missing and isinstance(col, float):
+                import math
+                is_missing = math.isnan(col)
+            if not is_missing and isinstance(col, float) and col.is_integer():
+                raw = str(int(col))
+            else:
+                raw = "" if is_missing else str(col).strip()
+
+            if not raw or raw.lower() in ("nan", "none", "<na>") or raw.startswith("Unnamed:"):
                 base = f"column_{idx + 1}"
             else:
                 norm = re.sub(r"[^a-zA-Z0-9_]+", "_", raw).strip("_")
@@ -110,14 +111,37 @@ class TabularStore:
                 if base[0].isdigit():
                     base = f"col_{base}"
 
-            count = seen.get(base, 0)
+            key = base.lower()
+            count = seen_lower.get(key, 0)
             if count == 0:
                 final_name = base
             else:
                 final_name = f"{base}_{count}"
-            seen[base] = count + 1
+            seen_lower[key] = count + 1
             clean_cols.append(final_name)
         return clean_cols
+
+    @classmethod
+    def _sanitize_dataframe_for_duckdb(cls, df: Any) -> Any:
+        """Normalize arbitrary column headers and stabilize null/mixed-type columns for DuckDB."""
+        import pandas as pd
+
+        df_clean = df.copy()
+        df_clean.columns = cls.normalize_column_headers(list(df_clean.columns))
+
+        for col in df_clean.columns:
+            series = df_clean[col]
+            if series.dtype == object or str(series.dtype) == "object":
+                non_null = [v for v in series.tolist() if v is not None and not pd.isna(v)]
+                types = {type(v) for v in non_null}
+                if len(types) > 1 or any(isinstance(v, (dict, list, tuple, set)) for v in non_null):
+                    df_clean[col] = [
+                        None if (v is None or pd.isna(v)) else (str(int(v)) if isinstance(v, float) and v.is_integer() else str(v))
+                        for v in series.tolist()
+                    ]
+                else:
+                    df_clean[col] = [None if (v is None or pd.isna(v)) else v for v in series.tolist()]
+        return df_clean
 
     @staticmethod
     def is_valid_relational_dataframe(df: Any) -> bool:
@@ -203,13 +227,20 @@ class TabularStore:
             import pandas as pd
             sep = "\t" if ext == ".tsv" else ","
             try:
-                # Load CSV via pandas to normalize headers and handle up to 100+ columns seamlessly
-                df = pd.read_csv(str(path), sep=sep)
+                df = None
+                for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+                    try:
+                        df = pd.read_csv(str(path), sep=sep, encoding=enc)
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                if df is None:
+                    df = pd.read_csv(str(path), sep=sep, encoding="utf-8", encoding_errors="ignore")
                 df = df.dropna(how="all").dropna(axis=1, how="all")
                 if not self.is_valid_relational_dataframe(df):
                     print(f"[TabularStore] Skipped non-relational or degenerate tabular extraction for doc '{doc_id}'")
                     return []
-                df.columns = self.normalize_column_headers(df.columns)
+                df = self._sanitize_dataframe_for_duckdb(df)
                 temp_name = f"_temp_df_{base_table_name}"
                 self.con.register(temp_name, df)
                 self.con.execute(f"CREATE OR REPLACE TABLE {base_table_name} AS SELECT * FROM {temp_name}")
@@ -222,7 +253,7 @@ class TabularStore:
                     quoted_path = str(path.resolve()).replace("'", "''")
                     self.con.execute(
                         f"CREATE OR REPLACE TABLE {base_table_name} AS "
-                        f"SELECT * FROM read_csv_auto('{quoted_path}', header=True)"
+                        f"SELECT * FROM read_csv_auto('{quoted_path}', header=True, ignore_errors=True)"
                     )
                     cols_info = self.con.execute(f"DESCRIBE {base_table_name}").fetchall()
                     row_cnt = self.con.execute(f"SELECT COUNT(*) FROM {base_table_name}").fetchone()[0]
@@ -247,8 +278,7 @@ class TabularStore:
                 if not self.is_valid_relational_dataframe(df):
                     continue
 
-                # Normalize column headers with underscore substitutions and trailing space removal
-                df.columns = self.normalize_column_headers(df.columns)
+                df = self._sanitize_dataframe_for_duckdb(df)
 
                 sanitized_sheet = self.sanitize_identifier(sheet_name)
                 sheet_table_name = f"{base_table_name}_{sanitized_sheet}"
@@ -320,9 +350,8 @@ class TabularStore:
 
         clean_table_name = self.sanitize_identifier(table_name)
 
-        # Make copy of DataFrame and ensure clean, non-empty, unique column names
-        df_clean = df.copy()
-        df_clean.columns = self.normalize_column_headers(df_clean.columns)
+        # Make copy of DataFrame and ensure clean, non-empty, unique column names and null-safe types
+        df_clean = self._sanitize_dataframe_for_duckdb(df)
 
         if user_id or thread_id:
             prefix = f"{self.sanitize_identifier(user_id or 'anon')}_{self.sanitize_identifier(thread_id or 'main')}_"

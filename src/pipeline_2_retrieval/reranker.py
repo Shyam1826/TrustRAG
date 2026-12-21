@@ -21,7 +21,10 @@ r"""
 3. PROCESS UNDER THE HOOD:
    - Pairs query with each candidate child's text: `[[query, child.text], ...]`.
    - Runs cross-encoder forward pass using `cross-encoder/ms-marco-MiniLM-L-6-v2`.
-   - Sorts candidate children descending by raw cross-encoder relevance scores.
+   - When `is_overview_query(query)` is True, applies a modest deterministic `+0.75` logit boost
+     to high-signal overview chunks (`is_overview_chunk(text)`) whose raw score > `-4.0` so
+     out-of-vault knowledge gap detection is never overridden.
+   - Sorts candidate children descending by adjusted cross-encoder relevance scores.
    - Resolves child chunks to ParentChunk objects via `local_store.get_parent(child.parent_id)`.
    - Performs Document-Aware Neighbor Context Expansion:
      * Groups resolved parent chunks by `doc_id`.
@@ -57,7 +60,12 @@ from sentence_transformers import CrossEncoder
 
 from src.common.config import config
 from src.common.schemas import ChildChunk, ParentChunk, RetrievalCandidate
-from src.pipeline_2_retrieval.fusion import is_comparative_or_multi_entity_query, is_comparative_query
+from src.pipeline_2_retrieval.fusion import (
+    is_comparative_or_multi_entity_query,
+    is_comparative_query,
+    is_overview_chunk,
+    is_overview_query,
+)
 
 
 def get_optimal_device() -> str:
@@ -195,8 +203,17 @@ class CrossEncoderReranker:
         # Compute cross-encoder relevance scores
         scores = self.model.predict(pairs, show_progress_bar=False)
 
-        # Pair candidates with cross-encoder scores and sort descending
-        scored_candidates = list(zip(valid_cids, scores))
+        # Apply modest deterministic boost to high-signal overview sections on broad queries
+        # while avoiding out-of-vault low-confidence candidates (raw_score <= -4.0)
+        overview_q = is_overview_query(query)
+        scored_candidates: List[tuple[str, float]] = []
+        for cid, raw_score in zip(valid_cids, scores):
+            score_val = float(raw_score)
+            if overview_q and score_val > -4.0 and is_overview_chunk(child_chunk_map[cid].text):
+                score_val += 0.75
+            scored_candidates.append((cid, score_val))
+
+        # Sort descending by adjusted cross-encoder score
         scored_candidates.sort(key=lambda x: x[1], reverse=True)
 
         # Step 1: Collect unique parent passages per document with highest score

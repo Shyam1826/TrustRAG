@@ -17,6 +17,7 @@ r"""
      * Section breadcrumbs preserved.
      * Tabular candidates retained verbatim without truncation.
      * Aggregated context budget ceiling enforcement.
+     * Adaptive comparative budget scaling up to 2,800 tokens for dual-entity comparisons.
    - Tests Batched DeBERTa NLI Adjudication:
      * Multi-claim adjudication executed via vectorized batch inference (`batch_size=32`).
      * Correct entailment classification.
@@ -42,7 +43,11 @@ import pytest
 
 from src.common.schemas import AtomicClaim, RetrievalCandidate
 from src.main import TrustRAGPipeline
-from src.pipeline_3_generation.compactor import ContextCompactor
+from src.pipeline_3_generation.compactor import (
+    COMPARATIVE_MAX_TOKEN_BUDGET,
+    DEFAULT_MAX_TOKEN_BUDGET,
+    ContextCompactor,
+)
 from src.pipeline_3_generation.prompt import build_rag_prompt
 from src.pipeline_4_verification.adjudicator import AuditAdjudicator
 from src.pipeline_4_verification.nli_model import DebertaNLIVerifier
@@ -229,3 +234,69 @@ def test_concurrent_sub_query_retrieval_integration() -> None:
     # Retrieval must complete cleanly without thread deadlocks or exceptions
     assert isinstance(candidates, list)
     pipeline.close()
+
+
+def test_adaptive_comparative_compaction_budget_scaling() -> None:
+    """Verify comparative queries scale ContextCompactor budget up to 2,800 tokens to preserve both papers."""
+    compactor = ContextCompactor()
+
+    # Create 6 GameGo chunks (~350 tokens each -> ~2,100 tokens) followed by 2 Sigma-Hunter chunks (~350 tokens each)
+    # With a 1,800-token cap, Sigma-Hunter would be dropped; with 2,800 tokens, both papers fit cleanly.
+    long_sentence_a = (
+        "GameGo applies strict temporal split isolation, cryptographic hash filtering, and benchmark "
+        "deduplication across training corpora to prevent data contamination between evaluation datasets "
+        "while logging token overlap ratios across all experimental runs. " * 7
+    ).strip()
+    long_sentence_b = (
+        "Sigma-Hunter enforces holdout contamination guards, semantic MinHash near-duplicate pruning, "
+        "and dataset lineage partitioning across fine-tuning splits to prevent evaluation leakage "
+        "throughout threat-hunting rule synthesis benchmarks. " * 7
+    ).strip()
+
+    contexts = [
+        RetrievalCandidate(
+            parent_id=f"p_a{i}",
+            doc_id="GameGo",
+            page_number=i + 1,
+            text=f"[Doc-{i + 1}] [Section: GameGo Guard {i + 1}]\n{long_sentence_a}",
+            score=0.95 - (i * 0.01),
+            match_type="dense",
+        )
+        for i in range(6)
+    ] + [
+        RetrievalCandidate(
+            parent_id="p_b1",
+            doc_id="Sigma-Hunter",
+            page_number=5,
+            text=f"[Doc-7] [Section: Sigma-Hunter Guard]\n{long_sentence_b}",
+            score=0.88,
+            match_type="dense",
+        ),
+        RetrievalCandidate(
+            parent_id="p_b2",
+            doc_id="Sigma-Hunter",
+            page_number=6,
+            text=f"[Doc-8] [Section: Sigma-Hunter Evaluation]\n{long_sentence_b}",
+            score=0.87,
+            match_type="dense",
+        ),
+    ]
+
+    single_query = "How does GameGo apply temporal split isolation?"
+    comp_query = "Compare how GameGo and Sigma-Hunter prevent data contamination between training and evaluation datasets"
+
+    assert compactor.resolve_token_budget(single_query, contexts) == DEFAULT_MAX_TOKEN_BUDGET
+    assert compactor.resolve_token_budget(comp_query, contexts) == COMPARATIVE_MAX_TOKEN_BUDGET == 2800
+
+    # At fixed 1,800 budget, trailing Sigma-Hunter chunks would be dropped
+    compacted_auto = compactor.compact_contexts(comp_query, contexts)
+    assert {"GameGo", "Sigma-Hunter"}.issubset({c.doc_id for c in compacted_auto})
+
+    # Adaptive comparative scaling (2,800 tokens) preserves both GameGo and Sigma-Hunter core sections
+    compacted_comp = compactor.compact_contexts(comp_query, contexts)
+    retained_docs = {c.doc_id for c in compacted_comp}
+    assert "GameGo" in retained_docs
+    assert "Sigma-Hunter" in retained_docs
+    assert any("Sigma-Hunter Evaluation" in c.text for c in compacted_comp)
+    total_tokens = sum(compactor.estimate_tokens(c.text) for c in compacted_comp)
+    assert 1800 < total_tokens <= 2800

@@ -4,8 +4,8 @@ r"""
    - Module: src/pipeline_1_ingestion/discover.py
    - Role: Document discovery and ingestion reader registry.
    - Purpose: Recursively scans data folders across arbitrary directory depths, registers
-     supported file extension handlers (.pdf, .xlsx, .xls, .docx, .csv, .txt), and derives
-     collision-safe unique doc_ids and folder hierarchies for incremental indexing.
+     supported file extension handlers (.pdf, .xlsx, .xls, .docx, .csv, .tsv, .txt, .md, .rtf, images),
+     and derives collision-safe unique doc_ids and folder hierarchies for incremental indexing.
 
 2. INPUT (IP):
    - raw_dir (str | Path): Base directory path to scan (e.g. `data/raw`).
@@ -41,11 +41,14 @@ from src.pipeline_1_ingestion.reader import read_document, read_excel
 # Registry of format-specific reader handlers
 READER_REGISTRY: Dict[str, Callable] = {
     ".pdf": read_document,
+    ".docx": read_document,
     ".xlsx": read_excel,
     ".xls": read_excel,
     ".csv": read_document,
+    ".tsv": read_document,
     ".txt": read_document,
     ".md": read_document,
+    ".rtf": read_document,
     ".jpg": read_document,
     ".jpeg": read_document,
     ".png": read_document,

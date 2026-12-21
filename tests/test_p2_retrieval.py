@@ -37,7 +37,12 @@ from src.pipeline_1_ingestion.vector_store import QdrantVectorStore
 from src.pipeline_2_retrieval.rewriter import QueryTransformer
 from src.pipeline_2_retrieval.search_dense import DenseSearcher, retrieve_dense
 from src.pipeline_2_retrieval.search_sparse import BM25Searcher
-from src.pipeline_2_retrieval.fusion import apply_rrf, is_comparative_query
+from src.pipeline_2_retrieval.fusion import (
+    apply_rrf,
+    is_comparative_query,
+    is_overview_chunk,
+    is_overview_query,
+)
 from src.pipeline_2_retrieval.reranker import CrossEncoderReranker
 
 
@@ -502,6 +507,102 @@ def test_fusion_and_reranker_solitary_document_quota_exemption():
     assert len(resolved) == 4
     for cand in resolved:
         assert cand.doc_id == "doc_target"
+
+
+def test_overview_query_and_chunk_detection():
+    """Verify overview query and high-signal structural chunk detectors."""
+    assert is_overview_query("Compare the core objectives and evaluation methodology of AdaGuard and Sigma-Hunter")
+    assert is_overview_query("Give me a high-level architecture overview and summary")
+    assert not is_overview_query(
+        "Compare the payment timelines and late fees between the Chase Affiliate Agreement and LinkPlusCorp Affiliate Agreement"
+    )
+    assert not is_overview_query("What is the TDP wattage of Model-X processor?")
+    assert not is_overview_query("How many rows are in the SLA table?")
+
+    assert is_overview_chunk("[Section: Abstract]\nThis paper introduces Sigma-Hunter.")
+    assert is_overview_chunk("1. Introduction\nAutomated threat detection requires...")
+    assert is_overview_chunk("## Evaluation Methodology\nWe test across 500 rules.")
+    assert is_overview_chunk("[Section: Conclusion]\nIn summary, our framework...")
+    assert not is_overview_chunk("[Section: Appendix B]\nTable 9 lists raw token counts.")
+    assert not is_overview_chunk("The batch size was set to 32 with learning rate 2e-5.")
+
+
+def test_reranker_overview_section_boost_and_low_score_guard():
+    """Verify overview queries boost Abstract/Methodology chunks while leaving out-of-vault low scores unboosted."""
+    store = LocalStore()
+    parent_body = ParentChunk(
+        parent_id="p_body",
+        doc_id="paper_1",
+        text="Generic body paragraph discussing minor hyperparameter tuning.",
+        page_number=1,
+        chunk_index=3,
+    )
+    parent_overview = ParentChunk(
+        parent_id="p_overview",
+        doc_id="paper_1",
+        text="[Section: Abstract]\nCore objectives and methodology of Sigma-Hunter.",
+        page_number=1,
+        chunk_index=0,
+    )
+    parent_oob = ParentChunk(
+        parent_id="p_oob",
+        doc_id="paper_2",
+        text="1. Introduction\nCompletely unrelated document with very low logit.",
+        page_number=1,
+        chunk_index=0,
+    )
+    store.store_parents([parent_body, parent_overview, parent_oob])
+
+    child_map = {
+        "c_body": ChildChunk(
+            chunk_id="c_body",
+            parent_id="p_body",
+            doc_id="paper_1",
+            text="Generic body paragraph discussing minor hyperparameter tuning.",
+            page_number=1,
+            chunk_index=3,
+        ),
+        "c_overview": ChildChunk(
+            chunk_id="c_overview",
+            parent_id="p_overview",
+            doc_id="paper_1",
+            text="[Section: Abstract]\nCore objectives and methodology of Sigma-Hunter.",
+            page_number=1,
+            chunk_index=0,
+        ),
+        "c_oob": ChildChunk(
+            chunk_id="c_oob",
+            parent_id="p_oob",
+            doc_id="paper_2",
+            text="1. Introduction\nCompletely unrelated document with very low logit.",
+            page_number=1,
+            chunk_index=0,
+        ),
+    }
+
+    class _FakeCrossEncoder:
+        def predict(self, pairs, show_progress_bar=False):
+            # Body scores slightly higher raw (1.4) than overview (1.0),
+            # while OOB introduction scores very low (-6.5 <= -4.0).
+            return [1.4, 1.0, -6.5]
+
+    reranker = CrossEncoderReranker.__new__(CrossEncoderReranker)
+    reranker.model = _FakeCrossEncoder()
+
+    resolved = reranker.rerank_and_resolve(
+        query="What are the core objectives and methodology?",
+        candidate_child_ids=["c_body", "c_overview", "c_oob"],
+        child_chunk_map=child_map,
+        local_store=store,
+        top_k=3,
+    )
+
+    # c_overview (1.0 + 0.75 = 1.75) overtakes c_body (1.4); c_oob (-6.5) stays unboosted at -6.5.
+    assert [c.parent_id for c in resolved] == ["p_overview", "p_body", "p_oob"]
+    assert resolved[0].score == pytest.approx(1.75)
+    assert resolved[1].score == pytest.approx(1.4)
+    assert resolved[2].score == pytest.approx(-6.5)
+
 
 
 

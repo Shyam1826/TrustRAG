@@ -15,7 +15,9 @@ r"""
 
 3. PROCESS UNDER THE HOOD:
    - Coreference & Ellipsis Detection (`is_conversational_query`):
-     * Scans for pronominal markers ('it', 'they', 'its', 'their', 'this', 'that').
+     * Scans for non-possessive pronominal markers ('it', 'they', 'them', 'theirs', 'this', 'that', 'these', 'those').
+     * Scans for possessive markers ('its', 'their'), suppressing history rewriting when the query
+       already introduces explicit capitalized named entities or multi-word subjects (e.g. "GameGo and Sigma-Hunter").
      * Scans for elliptical continuations ('what about', 'how about', 'compare that to',
        'and for', 'why?').
      * Returns False for standalone queries, bypassing unnecessary rewriting.
@@ -50,17 +52,57 @@ from src.pipeline_3_generation.prompt import FALLBACK_INSUFFICIENT_INFO
 class ConversationalQueryRewriter:
     """Reformulates multi-turn conversational user queries into standalone search intents."""
 
-    # Explicit conversational markers: pronouns, demonstratives, and elliptical questions
+    # Explicit conversational markers: non-possessive vs possessive pronouns, and elliptical questions
     _PRONOUN_PATTERN = re.compile(
         r"\b(?:it|its|they|them|their|theirs|this|that|these|those)\b",
         re.IGNORECASE,
     )
+    _NON_POSSESSIVE_PRONOUN_PATTERN = re.compile(
+        r"\b(?:it|they|them|theirs|this|that|these|those)\b",
+        re.IGNORECASE,
+    )
+    _POSSESSIVE_PRONOUN_PATTERN = re.compile(
+        r"\b(?:its|their)\b",
+        re.IGNORECASE,
+    )
+    _NON_ENTITY_CAPITALIZED_WORDS = {
+        "What", "How", "Why", "When", "Where", "Who", "Which", "Whose",
+        "Can", "Could", "Would", "Should", "Will", "Do", "Does", "Did",
+        "Is", "Are", "Was", "Were", "Have", "Has", "Had",
+        "Compare", "Explain", "Describe", "Summarize", "List", "Show", "Tell",
+        "Find", "Give", "Identify", "Analyze", "Evaluate", "Prevent",
+        "The", "A", "An", "In", "On", "For", "Between", "According", "Please",
+        "Chapter", "Section", "Table", "Figure", "Appendix", "Page", "Row", "Column", "Document",
+    }
     _ELLIPTICAL_PATTERNS = [
         re.compile(r"^(?:what\s+about|how\s+about|what\s+of|and\s+for|compare\s+(?:that|this)?\s*to)\b", re.IGNORECASE),
         re.compile(r"^(?:why|how\s+so|how\s+come|what\s+else|tell\s+me\s+more|explain\s+that)\??$", re.IGNORECASE),
         re.compile(r"^(?:and|also|but)\s+(?:what|how|where|when|who|is|are|does|do|can|could)\b", re.IGNORECASE),
         re.compile(r"^(?:and|also|what\s+about|how\s+about)\s+in\s+", re.IGNORECASE),
     ]
+
+    def _has_explicit_named_subject(self, query: str) -> bool:
+        """Detect if query explicitly introduces capitalized named entities or multi-word subjects."""
+        # 1. Mixed-case, CamelCase, or hyphenated proper nouns (e.g., GameGo, Sigma-Hunter, Model-X)
+        entity_matches = re.findall(
+            r"\b(?:[A-Z][a-z0-9]+(?:-[A-Z0-9][a-zA-Z0-9]*)*|[A-Z][A-Za-z0-9]*-[A-Z0-9][a-zA-Z0-9]*)\b",
+            query,
+        )
+        valid_entities = [e for e in entity_matches if e not in self._NON_ENTITY_CAPITALIZED_WORDS]
+        if valid_entities:
+            return True
+
+        # 2. Multi-word capitalized noun phrases or coordinated uppercase subjects (e.g., "BERT and GPT", "Apex Corp")
+        multi_word_caps = re.findall(
+            r"\b[A-Z][A-Za-z0-9_-]+(?:\s+(?:and|vs\.?|versus)\s+|\s+)[A-Z][A-Za-z0-9_-]+\b",
+            query,
+        )
+        for phrase in multi_word_caps:
+            first_word = phrase.split()[0]
+            if first_word not in self._NON_ENTITY_CAPITALIZED_WORDS:
+                return True
+
+        return False
 
     def __init__(self, generator: Optional[BaseGenerator] = None) -> None:
         """Initialize conversational rewriter with optional generator.
@@ -89,8 +131,15 @@ class ConversationalQueryRewriter:
             if pat.search(q_clean):
                 return True
 
-        # Check for pronouns / demonstratives
-        if self._PRONOUN_PATTERN.search(q_clean):
+        # Check for non-possessive pronouns / demonstratives requiring external referent resolution
+        if self._NON_POSSESSIVE_PRONOUN_PATTERN.search(q_clean):
+            return True
+
+        # Check for possessive pronouns ("its", "their"); skip rewriting if query introduces
+        # explicit capitalized named entities or multi-word subjects self-contained in the prompt
+        if self._POSSESSIVE_PRONOUN_PATTERN.search(q_clean):
+            if self._has_explicit_named_subject(q_clean):
+                return False
             return True
 
         # Terse monosyllabic follow-ups

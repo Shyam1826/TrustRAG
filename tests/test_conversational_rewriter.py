@@ -16,6 +16,8 @@ r"""
    - Tests `ConversationalQueryRewriter.is_conversational_query`:
      * Asserts standalone queries return False.
      * Asserts pronouns and elliptical queries return True.
+     * Asserts possessive pronouns ("its", "their") do NOT trigger rewriting when explicit
+       capitalized named entities or multi-word subjects appear in the query.
    - Tests `ConversationalQueryRewriter.rewrite_query`:
      * Standalone query passthrough.
      * Elliptical entity substitution ("What about Chase?" -> "What is the governing law in Chase?").
@@ -40,6 +42,7 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Generator
+import uuid
 import pytest
 
 from src.pipeline_2_retrieval.conversational_rewriter import ConversationalQueryRewriter
@@ -131,6 +134,27 @@ def test_rewrite_query_pronoun_resolution():
     assert "4096-bit" in rewritten_subjective
 
 
+def test_possessive_pronoun_no_bleed_with_explicit_named_entities():
+    """Verify queries introducing explicit capitalized named entities with 'their'/'its' pass through unchanged."""
+    rewriter = ConversationalQueryRewriter()
+
+    history = [
+        {"role": "user", "content": "What is inside the SLA classifications template?"},
+        {"role": "assistant", "content": "The SLA classifications template lists severity tiers and response windows [Doc-1]."},
+    ]
+
+    dual_entity_query = (
+        "How do GameGo and Sigma-Hunter prevent data contamination "
+        "between their training and evaluation datasets?"
+    )
+    assert rewriter.is_conversational_query(dual_entity_query) is False
+    assert rewriter.rewrite_query(dual_entity_query, history) == dual_entity_query
+
+    single_entity_query = "How does Sigma-Hunter validate its generated rules?"
+    assert rewriter.is_conversational_query(single_entity_query) is False
+    assert rewriter.rewrite_query(single_entity_query, history) == single_entity_query
+
+
 def test_pipeline_end_to_end_chat():
     """Verify full TrustRAGPipeline.chat() multi-turn conversation and database ledger persistence."""
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -143,8 +167,9 @@ def test_pipeline_end_to_end_chat():
 
         pipeline = TrustRAGPipeline(generator_type="mock")
 
-        user_id = "usr_conv_test_1"
-        thread_id = "thr_conv_test_1"
+        run_tag = uuid.uuid4().hex[:8]
+        user_id = f"usr_conv_test_{run_tag}"
+        thread_id = f"thr_conv_test_{run_tag}"
 
         # Ingest document scoped to this tenant
         pipeline.ingest_document(str(doc_path), doc_id="spec_doc", user_id=user_id, thread_id=thread_id)

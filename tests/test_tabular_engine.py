@@ -18,10 +18,12 @@ r"""
      * Ingestion of multi-sheet Excel files via pandas.
      * Table schema and column data type reflection.
    - Tests `TabularQueryEngine`:
-     * Query classification (`is_tabular_query`) against registered catalogs.
+     * Query classification (`is_tabular_query`) against registered catalogs, including
+       row/column/schema probes ("how many rows", "how many columns", "first N records",
+       "total entries", "per <column>").
      * Dynamic SQL synthesis handling boolean flags, operators, and projection columns.
      * Safe execution preventing mutating SQL and enforcing `LIMIT 15`.
-     * Candidate serialization formatting rows into structured `RetrievalCandidate` models.
+     * Candidate serialization emitting natural-language prose alongside row metadata.
    - Tests DeBERTa-v3 Verification Gate:
      * Audits row-derived factual assertions against candidate premise text.
      * Asserts entailment confidence >= 0.85 (GATE VERDICT: PASS).
@@ -107,18 +109,18 @@ def test_tabular_store_csv_ingestion_and_schema_reflection(synthetic_csv_file: P
     schemas = store.get_table_schemas()
     assert "synthetic_agreements" in schemas
     cols = schemas["synthetic_agreements"]
-    assert "Agreement ID" in cols
-    assert "Entity Name" in cols
-    assert "Liability Cap" in cols
-    assert "Term Months" in cols
+    assert "Agreement_ID" in cols
+    assert "Entity_Name" in cols
+    assert "Liability_Cap" in cols
+    assert "Term_Months" in cols
 
     cols_types = store.get_table_columns_with_types("synthetic_agreements")
-    assert "Agreement ID" in cols_types
-    assert cols_types["Term Months"] in ("BIGINT", "INTEGER")
+    assert "Agreement_ID" in cols_types
+    assert cols_types["Term_Months"] in ("BIGINT", "INTEGER")
 
-    rows = store.execute_query('SELECT * FROM synthetic_agreements WHERE "Agreement ID" = \'AGR_001\';')
+    rows = store.execute_query('SELECT * FROM synthetic_agreements WHERE "Agreement_ID" = \'AGR_001\';')
     assert len(rows) == 1
-    assert rows[0]["Entity Name"] == "Alpha Corp"
+    assert rows[0]["Entity_Name"] == "Alpha Corp"
     store.close()
 
 
@@ -133,10 +135,10 @@ def test_tabular_store_excel_multi_sheet_registration(synthetic_excel_file: Path
 
     schemas = store.get_table_schemas()
     assert "enterprise_catalog_Hardware" in schemas
-    assert "Server Model" in schemas["enterprise_catalog_Hardware"]
-    assert "Switch Model" in schemas["enterprise_catalog_Network"]
+    assert "Server_Model" in schemas["enterprise_catalog_Hardware"]
+    assert "Switch_Model" in schemas["enterprise_catalog_Network"]
 
-    hw_rows = store.execute_query('SELECT * FROM enterprise_catalog_Hardware WHERE "CPU Cores" > 60;')
+    hw_rows = store.execute_query('SELECT * FROM enterprise_catalog_Hardware WHERE "CPU_Cores" > 60;')
     assert len(hw_rows) == 2
     store.close()
 
@@ -171,8 +173,8 @@ def test_tabular_query_engine_sql_generation_and_execution(synthetic_csv_file: P
 
     rows = engine.execute_safe(sql)
     assert len(rows) == 1
-    assert rows[0]["Agreement ID"] == "AGR_001"
-    assert rows[0]["Entity Name"] == "Alpha Corp"
+    assert rows[0]["Agreement_ID"] == "AGR_001"
+    assert rows[0]["Entity_Name"] == "Alpha Corp"
     store.close()
 
 
@@ -195,7 +197,7 @@ def test_candidate_serialization(synthetic_csv_file: Path) -> None:
     store.register_table_from_file(synthetic_csv_file, doc_id="synthetic_agreements")
     engine = TabularQueryEngine(tabular_store=store)
 
-    rows = store.execute_query('SELECT * FROM synthetic_agreements WHERE "Agreement ID" = \'AGR_002\';')
+    rows = store.execute_query('SELECT * FROM synthetic_agreements WHERE "Agreement_ID" = \'AGR_002\';')
     candidates = engine.serialize_rows_to_candidates(rows, table_name="synthetic_agreements")
 
     assert len(candidates) == 1
@@ -204,8 +206,8 @@ def test_candidate_serialization(synthetic_csv_file: Path) -> None:
     assert cand.match_type == "tabular_sql"
     assert "Table: synthetic_agreements | Row: 1" in cand.section_name
     assert "[Section: Table: synthetic_agreements | Row: 1]" in cand.text
-    assert "Entity Name: Beta LLC" in cand.text
-    assert "Liability Cap: Yes" in cand.text
+    assert "Entity_Name: Beta LLC" in cand.text
+    assert "Liability_Cap: Yes" in cand.text
     store.close()
 
 
@@ -259,3 +261,132 @@ def test_orchestrator_retrieve_tabular_integration(synthetic_csv_file: Path) -> 
     assert candidates[0].match_type == "tabular_sql"
     assert "Beta LLC" in candidates[0].text
     pipeline.close()
+
+
+def test_expanded_tabular_intent_and_prose_nli_serialization() -> None:
+    """Verify expanded row/column/schema intent detection and DeBERTa-friendly prose serialization."""
+    store = TabularStore(db_path=":memory:")
+    df = pd.DataFrame({
+        "Department": ["IT Infrastructure", "IT Infrastructure", "IT Infrastructure", "Finance"],
+        "Tier": ["P1", "P2", "P3", "P1"],
+        "Response_Hours": [1, 4, 8, 2],
+    })
+    store.register_table_from_dataframe(df, table_name="sla_classifications", doc_id="sla_classifications")
+    engine = TabularQueryEngine(tabular_store=store)
+
+    # 1. Expanded row/column/schema/grouping queries
+    positive_queries = [
+        "How many rows are in sla_classifications?",
+        "How many columns does sla_classifications have?",
+        "Show the first 5 records in sla_classifications",
+        "What are the total entries in sla_classifications?",
+        "Show total entries per Department in sla_classifications",
+        "What are the columns in sla_classifications?",
+    ]
+    for q in positive_queries:
+        assert engine.is_tabular_query(q) is True, f"Expected tabular detection for: {q}"
+
+    # Still reject purely conceptual descriptive queries
+    assert engine.is_tabular_query("Explain the philosophy behind service level targets") is False
+
+    # 2. Natural-language prose serialization on grouped COUNT query
+    agg_rows = store.execute_query(
+        'SELECT "Department", COUNT(*) FROM sla_classifications WHERE "Department" = \'IT Infrastructure\' GROUP BY "Department";'
+    )
+    candidates = engine.serialize_rows_to_candidates(agg_rows, table_name="sla_classifications")
+    assert len(candidates) == 1
+    prose_cand = candidates[0]
+    expected_prose = "In table 'sla_classifications', for Department = 'IT Infrastructure', the count of entries is 3."
+    assert expected_prose in prose_cand.text
+
+    # 3. Verify DeBERTa-v3 NLI reliably classifies serialized SQL prose as ENTAILED
+    adjudicator = AuditAdjudicator()
+    nli_verifier = DebertaNLIVerifier()
+    claim = AtomicClaim(
+        claim_id="claim_agg_1",
+        claim_text="In table 'sla_classifications', for IT Infrastructure department, the count of entries is 3.",
+        cited_doc_ids=["Doc-1"],
+    )
+    report = adjudicator.adjudicate(
+        claims=[claim],
+        context_map={"Doc-1": prose_cand},
+        nli_verifier=nli_verifier,
+        draft_text="In table 'sla_classifications', for IT Infrastructure department, the count of entries is 3 [Doc-1].",
+    )
+    assert len(report.audits) == 1
+    assert report.audits[0].verdict == "ENTAILED"
+    store.close()
+
+
+def test_schema_driven_routing_and_messy_table_ingestion(tmp_path: Path) -> None:
+    """Verify arbitrary column/null CSV ingestion and schema-driven aggregation routing."""
+    csv_path = tmp_path / "inventory_ledger.csv"
+    csv_path.write_text(
+        "Warehouse,warehouse,Category,Unit Cost ($),Stock Qty,\n"
+        "North,Zone-A,Hardware,120.5,10,Note1\n"
+        "North,Zone-A,Software,,5,\n"
+        "South,Zone-B,Hardware,80.0,15,Note3\n",
+        encoding="utf-8",
+    )
+
+    store = TabularStore(db_path=":memory:")
+    tables = store.register_table_from_file(
+        csv_path,
+        doc_id="inventory_ledger",
+        user_id="default_user",
+        thread_id="main",
+    )
+    assert len(tables) == 1
+    tbl = tables[0]
+    cols = store.get_table_schemas(user_id="default_user", thread_id="main")[tbl]
+    # Case-insensitive duplicate and empty header handled cleanly
+    assert len(cols) == 6
+    assert len({c.lower() for c in cols}) == 6
+
+    engine = TabularQueryEngine(tabular_store=store)
+
+    # Null cells are omitted rather than rendered as 'nan'
+    rows = store.execute_query(
+        f'SELECT * FROM {tbl} WHERE "Category" = \'Software\';',
+        user_id="default_user",
+        thread_id="main",
+    )
+    cands = engine.serialize_rows_to_candidates(rows, table_name=tbl, user_id="default_user", thread_id="main")
+    assert len(cands) == 1
+    assert "nan" not in cands[0].text.lower()
+
+    # Schema-driven routing matches columns dynamically without filename mention
+    assert engine.is_tabular_query(
+        "What is the average unit cost per warehouse?",
+        user_id="default_user",
+        thread_id="main",
+    ) is True
+    assert engine.is_tabular_query(
+        "Show the breakdown of stock qty by category",
+        user_id="default_user",
+        thread_id="main",
+    ) is True
+
+    # Deterministic grouped SQL generation + execution on arbitrary column names
+    sql = engine.generate_sql(
+        "What is the average unit cost per warehouse?",
+        target_table=tbl,
+        user_id="default_user",
+        thread_id="main",
+    )
+    assert "AVG(" in sql.upper() and "GROUP BY" in sql.upper()
+    agg_rows = engine.execute_safe(sql, user_id="default_user", thread_id="main")
+    assert len(agg_rows) == 2
+
+    # Reject unrelated counts and tenant-prefix false positives ('default', 'user', 'main', 'above')
+    assert engine.is_tabular_query(
+        "How many attention parameters are used by the neural architecture?",
+        user_id="default_user",
+        thread_id="main",
+    ) is False
+    assert engine.is_tabular_query(
+        "Explain what the default user manual states above about latency",
+        user_id="default_user",
+        thread_id="main",
+    ) is False
+    store.close()
