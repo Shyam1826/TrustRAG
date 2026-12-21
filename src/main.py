@@ -145,6 +145,11 @@ class TrustRAGPipeline:
         self.known_doc_ids: Set[str] = set()
         self.doc_entity_map: Dict[str, str] = {}
         self.doc_source_paths: Dict[str, str] = {}
+        # Per-user isolated state registries (keyed by authenticated user_id)
+        self._user_active_dirs: Dict[str, Path] = {}
+        self._user_doc_ids: Dict[str, Set[str]] = {}
+        self._user_source_paths: Dict[str, Dict[str, str]] = {}
+        self._user_entity_maps: Dict[str, Dict[str, str]] = {}
         self.last_indexed_file_count: int = 0
         self.last_scanned_file_count: int = 0
         self.last_retrieved_contexts: List[RetrievalCandidate] = []
@@ -221,6 +226,124 @@ class TrustRAGPipeline:
             os.replace(tmp_path, self.vault_state_path)
         except Exception as e:
             print(f"[VaultState] Warning: Failed to persist active directory state: {e}")
+
+    @staticmethod
+    def _is_scoped_user(user_id: Optional[str]) -> bool:
+        """Return True when user_id represents an isolated non-default user account."""
+        return bool(user_id and user_id != "default_user")
+
+    @staticmethod
+    def _manifest_key(doc_id: str, user_id: Optional[str]) -> str:
+        """Namespace incremental manifest keys for isolated user accounts."""
+        if user_id and user_id != "default_user":
+            return f"{user_id}::{doc_id}"
+        return doc_id
+
+    def get_user_active_dir(self, user_id: Optional[str]) -> Optional[Path]:
+        """Return the active vault directory for a user (or global active_source_dir for default_user)."""
+        if self._is_scoped_user(user_id):
+            return self._user_active_dirs.get(str(user_id))
+        return self.active_source_dir
+
+    def set_user_active_dir(self, user_id: Optional[str], source_dir: Path) -> None:
+        """Set the active vault directory for a specific user."""
+        if self._is_scoped_user(user_id):
+            self._user_active_dirs[str(user_id)] = source_dir
+        else:
+            self.active_source_dir = source_dir
+            self._save_vault_state(source_dir)
+
+    def get_user_doc_ids(self, user_id: Optional[str]) -> Set[str]:
+        """Return indexed doc_ids visible to the given user."""
+        if self._is_scoped_user(user_id):
+            return self._user_doc_ids.setdefault(str(user_id), set())
+        return self.known_doc_ids
+
+    def get_user_source_paths(self, user_id: Optional[str]) -> Dict[str, str]:
+        """Return doc_id -> source_path mapping visible to the given user."""
+        if self._is_scoped_user(user_id):
+            return self._user_source_paths.setdefault(str(user_id), {})
+        return self.doc_source_paths
+
+    def _get_user_entity_map(self, user_id: Optional[str]) -> Dict[str, str]:
+        """Return doc_entity_map scoped to the given user."""
+        if self._is_scoped_user(user_id):
+            return self._user_entity_maps.setdefault(str(user_id), {})
+        return self.doc_entity_map
+
+    def _drop_tabular_user_tables(self, user_id: str) -> None:
+        """Remove only the specified user's tables from the shared TabularStore without touching other tenants."""
+        if not hasattr(self, "tabular_store") or self.tabular_store is None:
+            return
+        store = self.tabular_store
+        target_tables = [
+            tbl for tbl, tenant in list(store._table_to_tenant.items())
+            if tenant[0] == user_id
+        ]
+        for tbl in target_tables:
+            try:
+                store.con.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+            except Exception:
+                try:
+                    store.con.execute(f'DROP VIEW IF EXISTS "{tbl}"')
+                except Exception:
+                    pass
+            doc_id = store._table_to_doc.pop(tbl, None)
+            store._table_schemas.pop(tbl, None)
+            store._table_types.pop(tbl, None)
+            store._table_to_tenant.pop(tbl, None)
+            store._table_source_types.pop(tbl, None)
+            store._table_sheets.pop(tbl, None)
+            if doc_id and doc_id in store._doc_to_tables:
+                store._doc_to_tables[doc_id] = [t for t in store._doc_to_tables[doc_id] if t != tbl]
+                if not store._doc_to_tables[doc_id]:
+                    store._doc_to_tables.pop(doc_id, None)
+
+    def _clear_user_index_state(self, user_id: Optional[str], thread_id: Optional[str] = None) -> None:
+        """Clear indexed chunks, parents, doc metadata, and DuckDB tables for a single user."""
+        if not self._is_scoped_user(user_id):
+            for old_doc_id in list(self.known_doc_ids):
+                self.local_store.delete_document(old_doc_id, user_id=user_id, thread_id=thread_id)
+            if hasattr(self.local_store, "_parent_store"):
+                self.local_store._parent_store.clear()
+            self.all_child_chunks.clear()
+            self.child_chunk_map.clear()
+            self.known_doc_ids.clear()
+            self.doc_entity_map.clear()
+            self.doc_source_paths.clear()
+            self.last_retrieved_contexts = []
+            self.bm25_searcher = None
+            if hasattr(self, "tabular_store") and self.tabular_store is not None:
+                self.tabular_store.close()
+            self.tabular_store = TabularStore()
+            if hasattr(self, "tabular_engine") and self.tabular_engine is not None:
+                self.tabular_engine.tabular_store = self.tabular_store
+                self.tabular_engine.last_sql = None
+                self.tabular_engine.last_rows = []
+            if user_id is None or user_id == "default_user":
+                self.manifest.invalidate()
+            return
+
+        uid = str(user_id)
+        for old_doc_id in list(self.get_user_doc_ids(uid)):
+            self.local_store.delete_document(old_doc_id, user_id=uid, thread_id=thread_id)
+            self.manifest.remove_entry(self._manifest_key(old_doc_id, uid))
+        if hasattr(self.local_store, "_parent_store"):
+            for pid in [
+                pid for pid, parent in list(self.local_store._parent_store.items())
+                if getattr(parent, "user_id", None) == uid
+            ]:
+                self.local_store._parent_store.pop(pid, None)
+        self.all_child_chunks = [c for c in self.all_child_chunks if getattr(c, "user_id", None) != uid]
+        self.child_chunk_map = {c.chunk_id: c for c in self.all_child_chunks}
+        self._user_doc_ids[uid] = set()
+        self._user_source_paths[uid] = {}
+        self._user_entity_maps[uid] = {}
+        self.bm25_searcher = BM25Searcher(self.all_child_chunks) if self.all_child_chunks else None
+        self._drop_tabular_user_tables(uid)
+        if hasattr(self, "tabular_engine") and self.tabular_engine is not None:
+            self.tabular_engine.last_sql = None
+            self.tabular_engine.last_rows = []
 
     def _extract_entity_aliases(self, pages: List[Dict], assigned_doc_id: str) -> List[str]:
         """Extract candidate entity identifiers and document aliases using domain-agnostic NLP filtering."""
@@ -339,10 +462,12 @@ class TrustRAGPipeline:
             except Exception as e:
                 print(f"[TabularStore] Warning: Failed to register {path.name} in DuckDB: {e}")
 
-        # Step 0b: Check Incremental Manifest Fingerprint (for default or unassigned tenants)
-        if (user_id is None or user_id == "default_user") and not force_reindex and self.manifest.is_indexed_and_current(path, assigned_doc_id):
+        # Step 0b: Check Incremental Manifest Fingerprint
+        m_key = self._manifest_key(assigned_doc_id, user_id)
+        if not force_reindex and self.manifest.is_indexed_and_current(path, m_key):
             print(f"[Ingestion] '{assigned_doc_id}' unchanged (already indexed) -> Skipping.")
-            self.known_doc_ids.add(assigned_doc_id)
+            self.get_user_doc_ids(user_id).add(assigned_doc_id)
+            self.get_user_source_paths(user_id)[assigned_doc_id] = str(path.resolve())
             return []
 
         # If document was previously indexed with different content, clear stale points
@@ -409,8 +534,8 @@ class TrustRAGPipeline:
             self.child_chunk_map[child.chunk_id] = child
 
         self.all_child_chunks.extend(children)
-        self.known_doc_ids.add(assigned_doc_id)
-        self.doc_source_paths[assigned_doc_id] = str(path.resolve())
+        self.get_user_doc_ids(user_id).add(assigned_doc_id)
+        self.get_user_source_paths(user_id)[assigned_doc_id] = str(path.resolve())
 
         # Step 4: Index into Qdrant & Parent Cache
         self.local_store.upsert(children, parents=parents)
@@ -419,13 +544,12 @@ class TrustRAGPipeline:
         self.bm25_searcher = BM25Searcher(self.all_child_chunks)
 
         # Step 6: Record in Manifest
-        if user_id is None or user_id == "default_user":
-            self.manifest.record_indexed(
-                path=path,
-                doc_id=assigned_doc_id,
-                chunk_count=len(children),
-                metadata={"relative_path": doc_rel_path, "folders": doc_folders},
-            )
+        self.manifest.record_indexed(
+            path=path,
+            doc_id=self._manifest_key(assigned_doc_id, user_id),
+            chunk_count=len(children),
+            metadata={"relative_path": doc_rel_path, "folders": doc_folders, "user_id": user_id},
+        )
 
         print(f"Successfully indexed {len(children)} chunks from {path.name} (doc_id: '{assigned_doc_id}').")
         return children
@@ -477,7 +601,7 @@ class TrustRAGPipeline:
         """
         target_raw = directory_path if directory_path is not None else raw_dir
         if target_raw is None:
-            target_raw = self.active_source_dir
+            target_raw = self.get_user_active_dir(user_id) or self.active_source_dir
 
         if not str(target_raw).strip():
             raise ValueError("Source directory path cannot be empty.")
@@ -490,36 +614,17 @@ class TrustRAGPipeline:
         if not os.access(target_path, os.R_OK):
             raise ValueError(f"Source directory is not readable: {target_path}")
 
+        prev_dir = self.get_user_active_dir(user_id)
         try:
-            is_different_folder = self.active_source_dir.resolve() != target_path.resolve()
+            is_different_folder = prev_dir is None or (prev_dir.resolve() != target_path.resolve())
         except Exception:
-            is_different_folder = str(self.active_source_dir) != str(target_path)
+            is_different_folder = str(prev_dir) != str(target_path)
 
         if clear_previous and is_different_folder:
-            print(f"[Ingestion] Switching vault directory from '{self.active_source_dir}' to '{target_path}'; clearing previous index state.")
-            for old_doc_id in list(self.known_doc_ids):
-                self.local_store.delete_document(old_doc_id, user_id=user_id, thread_id=thread_id)
-            if hasattr(self.local_store, "_parent_store"):
-                self.local_store._parent_store.clear()
-            self.all_child_chunks.clear()
-            self.child_chunk_map.clear()
-            self.known_doc_ids.clear()
-            self.doc_entity_map.clear()
-            self.doc_source_paths.clear()
-            self.last_retrieved_contexts = []
-            self.bm25_searcher = None
-            if hasattr(self, "tabular_store") and self.tabular_store is not None:
-                self.tabular_store.close()
-            self.tabular_store = TabularStore()
-            if hasattr(self, "tabular_engine") and self.tabular_engine is not None:
-                self.tabular_engine.tabular_store = self.tabular_store
-                self.tabular_engine.last_sql = None
-                self.tabular_engine.last_rows = []
-            if user_id is None or user_id == "default_user":
-                self.manifest.invalidate()
+            print(f"[Ingestion] Switching vault directory for user '{user_id or 'default'}' from '{prev_dir}' to '{target_path}'; clearing previous index state.")
+            self._clear_user_index_state(user_id=user_id, thread_id=thread_id)
 
-        self.active_source_dir = target_path
-        self._save_vault_state(target_path)
+        self.set_user_active_dir(user_id, target_path)
 
         exts = supported_extensions or set(config.ingestion.supported_extensions)
         with self.tracer.trace_step("Document Discovery", "src/pipeline_1_ingestion/reader.py", "discover_raw_documents"):
@@ -528,11 +633,11 @@ class TrustRAGPipeline:
 
         if force_reindex:
             print("[Ingestion] Force re-index requested: invalidating manifest cache.")
-            self.manifest.invalidate()
-            self.all_child_chunks.clear()
-            self.child_chunk_map.clear()
-            self.known_doc_ids.clear()
-            self.doc_source_paths.clear()
+            self._clear_user_index_state(user_id=user_id, thread_id=thread_id)
+
+        user_docs = self.get_user_doc_ids(user_id)
+        user_paths = self.get_user_source_paths(user_id)
+        user_entity_map = self._get_user_entity_map(user_id)
 
         all_indexed: List[ChildChunk] = []
         indexed_count = 0
@@ -540,7 +645,7 @@ class TrustRAGPipeline:
 
         for file_path, doc_id, rel_str, folders in discovered:
             if file_path.suffix.lower() in exts:
-                self.doc_source_paths[doc_id] = str(file_path.resolve())
+                user_paths[doc_id] = str(file_path.resolve())
                 # Ensure tabular file is registered in DuckDB in-memory store
                 if file_path.suffix.lower() in (".csv", ".tsv", ".xlsx", ".xls"):
                     try:
@@ -553,9 +658,10 @@ class TrustRAGPipeline:
                     except Exception as e:
                         print(f"[TabularStore] Warning: Failed to register {file_path.name} in DuckDB: {e}")
 
-                if (user_id is None or user_id == "default_user") and not force_reindex and self.manifest.is_indexed_and_current(file_path, doc_id):
+                m_key = self._manifest_key(doc_id, user_id)
+                if not force_reindex and self.manifest.is_indexed_and_current(file_path, m_key):
                     print(f"[Ingestion] '{doc_id}' unchanged (already indexed) -> Skipping.")
-                    self.known_doc_ids.add(doc_id)
+                    user_docs.add(doc_id)
                     skipped_count += 1
                     if file_path.suffix.lower() == ".pdf":
                         try:
@@ -568,13 +674,13 @@ class TrustRAGPipeline:
                             )
                             if pdf_pages:
                                 for alias in self._extract_entity_aliases(pdf_pages, doc_id):
-                                    self.doc_entity_map[alias] = doc_id
+                                    user_entity_map[alias] = doc_id
                         except Exception:
                             for alias in self._extract_entity_aliases([], doc_id):
-                                self.doc_entity_map[alias] = doc_id
+                                user_entity_map[alias] = doc_id
                     else:
                         for alias in self._extract_entity_aliases([], doc_id):
-                            self.doc_entity_map[alias] = doc_id
+                            user_entity_map[alias] = doc_id
                 else:
                     chunks = self.ingest_document(
                         str(file_path),
@@ -589,22 +695,35 @@ class TrustRAGPipeline:
                     indexed_count += 1
 
         # If any files were skipped or in-memory chunks are empty, hydrate from persistent vector store
-        if (skipped_count > 0 or len(self.all_child_chunks) == 0) and not (clear_previous and is_different_folder and len(discovered) == 0):
+        has_user_chunks = any(
+            (getattr(c, "user_id", None) == user_id) if self._is_scoped_user(user_id) else True
+            for c in self.all_child_chunks
+        )
+        if (skipped_count > 0 or not has_user_chunks) and not (clear_previous and is_different_folder and len(discovered) == 0):
             stored_chunks = self.local_store.load_all_child_chunks(user_id=user_id, thread_id=thread_id)
+            if self._is_scoped_user(user_id):
+                stored_chunks = [c for c in stored_chunks if getattr(c, "user_id", None) == str(user_id)]
             if stored_chunks:
-                self.all_child_chunks = stored_chunks
-                self.child_chunk_map = {c.chunk_id: c for c in stored_chunks}
-                for c in stored_chunks:
-                    self.known_doc_ids.add(c.doc_id)
-                    if c.doc_id not in self.doc_source_paths:
-                        if c.relative_path:
-                            self.doc_source_paths[c.doc_id] = str((target_path / c.relative_path).resolve())
-                        else:
-                            self.doc_source_paths[c.doc_id] = c.doc_id
-                if self.bm25_searcher is None:
-                    self.bm25_searcher = BM25Searcher(stored_chunks)
+                if self._is_scoped_user(user_id):
+                    uid = str(user_id)
+                    other_chunks = [c for c in self.all_child_chunks if getattr(c, "user_id", None) != uid]
+                    self.all_child_chunks = other_chunks + stored_chunks
+                    self.child_chunk_map = {c.chunk_id: c for c in self.all_child_chunks}
                 else:
-                    self.bm25_searcher.index_documents(stored_chunks)
+                    self.all_child_chunks = stored_chunks
+                    self.child_chunk_map = {c.chunk_id: c for c in stored_chunks}
+
+                for c in stored_chunks:
+                    user_docs.add(c.doc_id)
+                    if c.doc_id not in user_paths:
+                        if c.relative_path:
+                            user_paths[c.doc_id] = str((target_path / c.relative_path).resolve())
+                        else:
+                            user_paths[c.doc_id] = c.doc_id
+                if self.bm25_searcher is None:
+                    self.bm25_searcher = BM25Searcher(self.all_child_chunks)
+                else:
+                    self.bm25_searcher.index_documents(self.all_child_chunks)
                 print(f"[State Hydration] Hydrated {len(stored_chunks)} chunks and BM25 index from persistent vector store.")
         elif self.bm25_searcher is None and len(self.all_child_chunks) > 0:
             self.bm25_searcher = BM25Searcher(self.all_child_chunks)
@@ -632,8 +751,8 @@ class TrustRAGPipeline:
 
         sub_doc_filter, sub_matched_entities = self.rewriter.extract_doc_filter(
             sub_q,
-            list(self.known_doc_ids),
-            doc_entity_map=self.doc_entity_map,
+            list(self.get_user_doc_ids(user_id)),
+            doc_entity_map=self._get_user_entity_map(user_id),
         )
         sub_clean_q = self.rewriter.transform(sub_q, entities_to_strip=sub_matched_entities)
         sub_tokens = [t.lower() for t in sub_clean_q.split() if t.strip()]
@@ -684,8 +803,8 @@ class TrustRAGPipeline:
             t_qrw = time.perf_counter()
             doc_filter, matched_entities = self.rewriter.extract_doc_filter(
                 user_query,
-                list(self.known_doc_ids),
-                doc_entity_map=self.doc_entity_map,
+                list(self.get_user_doc_ids(user_id)),
+                doc_entity_map=self._get_user_entity_map(user_id),
             )
             clean_query = self.rewriter.transform(user_query, entities_to_strip=matched_entities)
             query_tokens = [t.lower() for t in clean_query.split() if t.strip()]
@@ -839,8 +958,8 @@ class TrustRAGPipeline:
             t_qrw = time.perf_counter()
             doc_filter, matched_entities = self.rewriter.extract_doc_filter(
                 user_query,
-                list(self.known_doc_ids),
-                doc_entity_map=self.doc_entity_map,
+                list(self.get_user_doc_ids(user_id)),
+                doc_entity_map=self._get_user_entity_map(user_id),
             )
             clean_query = self.rewriter.transform(user_query, entities_to_strip=matched_entities)
             with self._timing_lock:

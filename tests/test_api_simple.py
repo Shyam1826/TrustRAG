@@ -32,17 +32,33 @@ import tempfile
 import pytest
 from fastapi.testclient import TestClient
 
-from src.api import app, get_pipeline, set_pipeline
+from src.api import app, get_auth_store, get_pipeline, set_auth_store, set_pipeline
+from src.auth import AuthStore
 from src.main import TrustRAGPipeline
 from src.pipeline_1_ingestion.manifest import IngestionManifest
 
 
 @pytest.fixture(scope="module")
-def client() -> TestClient:
-    """Initialize TestClient with injected mock TrustRAGPipeline."""
-    mock_pipeline = TrustRAGPipeline(generator_type="mock")
+def client(tmp_path_factory) -> TestClient:
+    """Initialize authenticated TestClient with injected mock TrustRAGPipeline and isolated AuthStore."""
+    tmp_dir = tmp_path_factory.mktemp("api_simple_auth")
+    auth_store = AuthStore(db_path=tmp_dir / "users.db")
+    set_auth_store(auth_store)
+
+    mock_pipeline = TrustRAGPipeline(generator_type="mock", qdrant_location=":memory:")
     set_pipeline(mock_pipeline)
-    return TestClient(app)
+
+    test_client = TestClient(app)
+    reg = test_client.post(
+        "/auth/register",
+        json={"username": "simple_tester", "password": "secret_password_123"},
+    )
+    assert reg.status_code == 200
+    token = reg.json()["access_token"]
+    test_client.headers.update({"Authorization": f"Bearer {token}"})
+    yield test_client
+    set_auth_store(None)
+    mock_pipeline.close()
 
 
 def test_api_health(client: TestClient):
@@ -180,18 +196,30 @@ def test_api_thread_lifecycle(client: TestClient):
 
 
 def test_api_vault_set_directory(tmp_path: Path):
-    """Verify /api/vault/set-directory validates paths, switches active vault directory, and persists vault_state.json."""
+    """Verify /api/vault/set-directory validates paths and scopes active vault directory per logged-in user."""
     previous_pipeline = get_pipeline()
+    previous_auth_store = get_auth_store()
     vault_state_file = tmp_path / "vault_state.json"
     manifest_file = tmp_path / "ingestion_manifest.json"
+    isolated_auth = AuthStore(db_path=tmp_path / "users.db")
     isolated_pipeline = TrustRAGPipeline(
         generator_type="mock",
         qdrant_location=":memory:",
         manifest=IngestionManifest(manifest_path=manifest_file),
         vault_state_path=vault_state_file,
     )
+    set_auth_store(isolated_auth)
     set_pipeline(isolated_pipeline)
     local_client = TestClient(app)
+
+    reg = local_client.post(
+        "/auth/register",
+        json={"username": "vault_tester", "password": "secret_password_123"},
+    )
+    assert reg.status_code == 200
+    reg_data = reg.json()
+    user_id = reg_data["user"]["id"]
+    local_client.headers.update({"Authorization": f"Bearer {reg_data['access_token']}"})
 
     try:
         # 1. Invalid / missing directory returns 404
@@ -238,11 +266,9 @@ def test_api_vault_set_directory(tmp_path: Path):
         assert "policy_alpha" in data_a["documents"]
         assert len(data_a["tables"]) >= 1
 
-        # Verify vault_state.json persisted active_source_dir
-        assert vault_state_file.exists()
-        import json
-        saved_state = json.loads(vault_state_file.read_text(encoding="utf-8"))
-        assert saved_state["active_source_dir"] == str(dir_a)
+        # Verify SQLite user_vaults persisted active_source_dir strictly for this user
+        assert isolated_auth.get_user_vault_dir(user_id) == str(dir_a)
+        assert not vault_state_file.exists()
 
         # Verify GET /api/documents exposes active_source_dir and per-document source_path
         catalog_a = local_client.get("/api/documents").json()
@@ -270,15 +296,19 @@ def test_api_vault_set_directory(tmp_path: Path):
         assert "policy_alpha" not in data_b["documents"]
         assert data_b["tables"] == []
 
-        # 6. Restart remembers last selected directory from vault_state.json
+        # 6. Restart remembers last selected directory from SQLite user_vaults
         restarted_pipeline = TrustRAGPipeline(
             generator_type="mock",
             qdrant_location=":memory:",
             manifest=IngestionManifest(manifest_path=manifest_file),
             vault_state_path=vault_state_file,
         )
-        assert restarted_pipeline.active_source_dir == dir_b
+        set_pipeline(restarted_pipeline)
+        me_res = local_client.get("/auth/me")
+        assert me_res.status_code == 200
+        assert me_res.json()["active_source_dir"] == str(dir_b)
         restarted_pipeline.close()
     finally:
         isolated_pipeline.close()
         set_pipeline(previous_pipeline)
+        set_auth_store(previous_auth_store)

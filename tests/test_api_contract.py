@@ -47,7 +47,8 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 
-from src.api import app, set_pipeline
+from src.api import app, set_auth_store, set_pipeline
+from src.auth import AuthStore
 from src.common.schemas import GroundingMode, ProvenanceCoordinate, RetrievalCandidate
 from src.main import TrustRAGPipeline
 
@@ -74,12 +75,27 @@ class MockNLIVerifier:
 
 
 @pytest.fixture(scope="module")
-def client() -> TestClient:
-    """Initialize TestClient with injected mock TrustRAGPipeline."""
-    mock_pipeline = TrustRAGPipeline(generator_type="mock")
+def client(tmp_path_factory) -> TestClient:
+    """Initialize authenticated TestClient with injected mock TrustRAGPipeline and isolated AuthStore."""
+    tmp_dir = tmp_path_factory.mktemp("api_contract_auth")
+    auth_store = AuthStore(db_path=tmp_dir / "users.db")
+    set_auth_store(auth_store)
+
+    mock_pipeline = TrustRAGPipeline(generator_type="mock", qdrant_location=":memory:")
     mock_pipeline.nli_verifier = MockNLIVerifier()
     set_pipeline(mock_pipeline)
-    return TestClient(app)
+
+    test_client = TestClient(app)
+    reg_res = test_client.post(
+        "/auth/register",
+        json={"username": "contract_tester", "password": "secret_password_123"},
+    )
+    assert reg_res.status_code == 200
+    token = reg_res.json()["access_token"]
+    test_client.headers.update({"Authorization": f"Bearer {token}"})
+    yield test_client
+    set_auth_store(None)
+    mock_pipeline.close()
 
 
 def test_query_a_in_vault_closed_world_contract(client: TestClient, monkeypatch):

@@ -3,51 +3,45 @@ r"""
 1. PURPOSE & ROLE:
    - Module: src/api.py
    - Role: FastAPI Backend REST API Gateway & Trust Audit Engine for TrustRAG.
-   - Purpose: Exposes high-assurance verification, conversational chat with coreference
-     reformulation, multi-turn ledger history, thread session management, document auto-indexing,
-     DuckDB tabular catalog endpoints, Knowledge Gap detection, and Dual-Mode Grounding
-     (Closed-World vs. Open-World Fallback) with serialized TrustAuditReport contracts.
+   - Purpose: Exposes JWT multi-user authentication (`/auth/register`, `/auth/login`,
+     `/auth/me`), per-user isolated Document Vault directory switching, DuckDB tabular
+     catalog endpoints, multi-turn chat sessions/history (`data/processed/users.db`),
+     and high-assurance closed-world / open-world verification with TrustAuditReport contracts.
 
 2. INPUT (IP):
-   - HTTP Requests:
-     * POST /api/chat, /api/query, /api/ask, /query, /ask, /chat:
-       JSON payload {"query": str, "thread_id": Optional[str], "user_id": Optional[str]}.
-     * POST /api/threads: Initialize new chat thread.
-     * GET /api/threads: List user's conversation threads.
-     * DELETE /api/threads/{thread_id}: Delete a thread and its history.
-     * GET /api/threads/{thread_id}/messages: Retrieve full message history with audits.
-     * GET /api/history: Query parameter thread_id (defaults to "default_thread").
-     * GET /api/documents: Catalog reflection request returning `active_source_dir` & `source_path`.
-     * POST /api/documents/refresh: Manual re-sync of active source directory.
-     * POST /api/vault/set-directory: Switch and ingest a dynamic local document vault folder.
-     * GET /api/health: Health check probe.
+   - Auth Requests:
+     * POST /auth/register, /api/auth/register
+     * POST /auth/login, /api/auth/login
+     * GET /auth/me, /api/auth/me (Bearer JWT)
+   - Protected HTTP Requests (Authorization: Bearer <token>):
+     * POST /api/chat, /api/query, /api/ask, /query, /ask, /chat
+     * POST /api/threads, GET /api/threads, DELETE /api/threads/{thread_id}
+     * GET /api/threads/{thread_id}/messages, GET /api/history
+     * GET /api/documents, POST /api/documents/refresh, POST /api/vault/set-directory
+     * POST /api/upload
+   - Public Probe:
+     * GET /api/health
 
 3. PROCESS UNDER THE HOOD:
-   - Configures FastAPI with CORS middleware permitting frontend client origins.
-   - Lifespan context manager auto-indexes documents in `pipeline.active_source_dir` on startup.
-   - Supports runtime directory switching via `/api/vault/set-directory` with validation
-     (HTTP 400/404), optional stale index clearing, and persistent `vault_state.json`.
-   - Serializes complete TrustAuditReport contract:
-     * `answer`: Generated draft with citation pill markers [Doc-k].
-     * `grounding_mode`: Lowercase "closed_world" vs. "open_world_fallback".
-     * `source_attribution`: "INTERNAL_DOCUMENT_VAULT" vs. "OPEN_WORLD_GENERAL_KNOWLEDGE".
-     * `gap_reason`: "NO_CANDIDATES", "LOW_CONFIDENCE", "CLOSED_WORLD_REFUSAL", or None.
-     * `trust_score`: Percentage confidence (e.g. 100.0 or 0.0).
-     * `verdict`: "PASS", "WARN", "FAIL", or "UNVERIFIED_OPEN_WORLD".
-     * `contexts`: Retrieved candidate metadata (doc_id, page_number, score, breadcrumbs, snippet).
-     * `audits`: Atomic claim NLI audits (claim_text, label, confidence, cited_doc_id, citations).
-     * `latency_breakdown` & `stage_timings_ms`: Execution tracer and per-stage millisecond timings.
-     * `route`, `sql_query`, `tabular_results`: DuckDB relational routing artifacts.
+   - Enforces JWT Bearer authentication on all vault, ingest, thread, chat, and query
+     routes via `get_current_user()` (`src/auth.py`).
+   - Strictly scopes `active_source_dir` (persisted per user in `user_vaults`), indexed
+     documents, DuckDB tables, and `chat_sessions` / `chat_messages` to `current_user.id`.
+   - Serializes complete TrustAuditReport contract (`answer`, `grounding_mode`,
+     `source_attribution`, `gap_reason`, `trust_score`, `verdict`, `contexts`, `audits`,
+     `latency_breakdown`, `stage_timings_ms`, `route`, `sql_query`, `tabular_results`).
 
 4. OUTPUT (OP):
-   - JSON responses adhering to strict Pydantic API response models (ChatResponse,
-     DocumentListResponse, VaultDirectoryResponse, HealthResponse, ThreadCreateResponse, ThreadItem).
+   - JSON responses adhering to Pydantic API models (`AuthTokenResponse`, `AuthUserResponse`,
+     `ChatResponse`, `DocumentListResponse`, `VaultDirectoryResponse`, `HealthResponse`,
+     `ThreadCreateResponse`, `ThreadItem`).
 
 5. LIBRARIES & DEPENDENCIES:
-   - fastapi, fastapi.middleware.cors, uvicorn, pydantic, uuid.
+   - fastapi, fastapi.middleware.cors, uvicorn, pydantic, threading, uuid.
    - pathlib.Path, shutil, typing.
-   - src.main (TrustRAGPipeline).
-   - src.common.schemas (GroundingMode, ProvenanceCoordinate, RetrievalCandidate, TrustAuditReport).
+   - src.auth (`AuthStore`, `AuthenticatedUser`, `create_access_token`, `get_auth_store`, `get_current_user`, `set_auth_store`).
+   - src.main (`TrustRAGPipeline`).
+   - src.common.schemas (`GroundingMode`, `ProvenanceCoordinate`, `TrustAuditReport`).
 ================================================================================
 """
 
@@ -55,18 +49,28 @@ from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 import shutil
+import threading
 from typing import Any, Dict, List, Optional
 import uuid
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from src.common.schemas import GroundingMode, ProvenanceCoordinate, TrustAuditReport
+from src.auth import (
+    AuthenticatedUser,
+    AuthStore,
+    create_access_token,
+    get_auth_store,
+    get_current_user,
+    set_auth_store,
+)
+from src.common.schemas import TrustAuditReport
 from src.main import TrustRAGPipeline
 
-# Pipeline Singleton Manager
+# Pipeline Singleton Manager & Lock
 _pipeline_instance: Optional[TrustRAGPipeline] = None
+_pipeline_lock = threading.RLock()
 
 
 def get_pipeline() -> TrustRAGPipeline:
@@ -84,7 +88,7 @@ def set_pipeline(pipeline: TrustRAGPipeline) -> None:
 
 
 def ensure_default_user(repo) -> None:
-    """Ensure standard default_user exists in database ledger."""
+    """Ensure standard default_user exists in pipeline SQLAlchemy ledger."""
     if repo is None:
         return
     user = repo.get_user_by_id("default_user")
@@ -102,31 +106,35 @@ def ensure_default_user(repo) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """FastAPI lifespan context manager: Auto-indexes all documents in data/raw/ on startup."""
+    """FastAPI lifespan context manager: Initializes auth store, pipeline models, and stores."""
+    get_auth_store()
     pipeline = get_pipeline()
-    if hasattr(pipeline, "db_repo") and pipeline.db_repo is not None:
-        ensure_default_user(pipeline.db_repo)
 
-    raw_dir = getattr(pipeline, "active_source_dir", None) or (Path("data/raw") if Path("data/raw").exists() else Path("data"))
-
-    print(f"[API Startup] Auto-indexing documents recursively from '{raw_dir}'...")
-    try:
-        pipeline.ingest_directory(
-            directory_path=str(raw_dir),
-            force_reindex=False,
-            user_id="default_user",
-            thread_id=None,
-        )
-        print(f"[API Startup] Auto-indexing completed. Known documents: {len(pipeline.known_doc_ids)}")
-    except Exception as e:
-        print(f"[API Startup] Warning during auto-ingest: {e}")
+    auto_index = os.getenv("AUTO_INDEX_DEFAULT_VAULT", "false").strip().lower() in ("1", "true", "yes")
+    if auto_index:
+        if hasattr(pipeline, "db_repo") and pipeline.db_repo is not None:
+            ensure_default_user(pipeline.db_repo)
+        raw_dir = getattr(pipeline, "active_source_dir", None) or (Path("data/raw") if Path("data/raw").exists() else Path("data"))
+        print(f"[API Startup] Auto-indexing default startup documents from '{raw_dir}'...")
+        try:
+            pipeline.ingest_directory(
+                directory_path=str(raw_dir),
+                force_reindex=False,
+                user_id="default_user",
+                thread_id=None,
+            )
+            print(f"[API Startup] Auto-indexing completed. Default documents: {len(pipeline.known_doc_ids)}")
+        except Exception as e:
+            print(f"[API Startup] Warning during auto-ingest: {e}")
+    else:
+        print("[API Startup] Auth DB and pipeline stores initialized (startup auto-indexing disabled; vaults load per user).")
     yield
 
 
 app = FastAPI(
     title="TrustRAG API",
-    description="High-Assurance Retrieval-Augmented Generation with Trust Verification & Provenance Lineage",
-    version="1.0.0",
+    description="High-Assurance Retrieval-Augmented Generation with Multi-User Isolation & Trust Verification",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -149,7 +157,38 @@ app.add_middleware(
 
 
 # ------------------------------------------------------------------------------
-# Request / Response Schemas
+# Auth Request / Response Schemas
+# ------------------------------------------------------------------------------
+
+class AuthRegisterRequest(BaseModel):
+    username: str = Field(..., min_length=2, description="Unique username")
+    password: str = Field(..., min_length=4, description="Account password")
+    email: Optional[str] = Field(None, description="Optional email address")
+    full_name: Optional[str] = Field(None, description="Optional display name")
+
+
+class AuthLoginRequest(BaseModel):
+    username: Optional[str] = Field(None, description="Username or email")
+    email: Optional[str] = Field(None, description="Email alias for login")
+    password: str = Field(..., description="Account password")
+
+
+class AuthUserResponse(BaseModel):
+    id: str
+    username: str
+    email: str
+    full_name: Optional[str] = None
+    active_source_dir: str = ""
+
+
+class AuthTokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: AuthUserResponse
+
+
+# ------------------------------------------------------------------------------
+# Core API Request / Response Schemas
 # ------------------------------------------------------------------------------
 
 class ThreadCreateResponse(BaseModel):
@@ -171,7 +210,7 @@ class ThreadDeleteResponse(BaseModel):
 class ChatRequest(BaseModel):
     query: str = Field(..., description="Natural language search query or follow-up question")
     thread_id: Optional[str] = Field("default_thread", description="Active thread session identifier")
-    user_id: Optional[str] = Field("default_user", description="Tenant user identifier")
+    user_id: Optional[str] = Field(None, description="Ignored when authenticated; strictly derived from JWT")
 
 
 class ContextItem(BaseModel):
@@ -232,7 +271,7 @@ class DocumentMetadataItem(BaseModel):
 class DocumentListResponse(BaseModel):
     documents: List[str]
     tables: List[str]
-    active_source_dir: str = "data/raw"
+    active_source_dir: str = ""
     document_details: List[DocumentMetadataItem] = Field(default_factory=list)
     source_paths: Dict[str, str] = Field(default_factory=dict)
 
@@ -257,8 +296,75 @@ class HealthResponse(BaseModel):
 
 
 # ------------------------------------------------------------------------------
-# Helper: Serialization Function
+# Internal Helpers: Tenant Scoping & Report Serialization
 # ------------------------------------------------------------------------------
+
+def _resolve_user_thread_id(raw_thread_id: Optional[str], user_id: str) -> tuple[str, str]:
+    """Return `(display_thread_id, scoped_storage_thread_id)` isolated per user."""
+    cleaned = raw_thread_id.strip() if (raw_thread_id and raw_thread_id.strip()) else "default_thread"
+    if cleaned == "default_thread":
+        return "default_thread", f"default_thread_{user_id}"
+    return cleaned, cleaned
+
+
+def _ensure_user_vault_loaded(
+    pipeline: TrustRAGPipeline,
+    auth_store: AuthStore,
+    user_id: str,
+) -> None:
+    """Hydrate a user's persisted vault directory into pipeline state if not yet loaded in memory."""
+    saved_dir = auth_store.get_user_vault_dir(user_id)
+    if not saved_dir:
+        return
+    current_in_mem = pipeline.get_user_active_dir(user_id)
+    if current_in_mem is not None:
+        return
+    target = Path(saved_dir)
+    if not target.exists() or not target.is_dir():
+        return
+    with _pipeline_lock:
+        if pipeline.get_user_active_dir(user_id) is None:
+            pipeline.ingest_directory(
+                directory_path=str(target),
+                force_reindex=False,
+                clear_previous=False,
+                user_id=user_id,
+                thread_id=None,
+            )
+
+
+def _build_document_list_response(
+    pipeline: TrustRAGPipeline,
+    user_id: str,
+    auth_store: AuthStore,
+) -> DocumentListResponse:
+    """Build document & table catalog strictly scoped to the authenticated user."""
+    _ensure_user_vault_loaded(pipeline, auth_store, user_id)
+
+    tables: List[str] = []
+    if hasattr(pipeline, "tabular_store") and pipeline.tabular_store is not None:
+        tables = pipeline.tabular_store.get_table_names(user_id=user_id, thread_id=None)
+
+    docs = sorted(list(pipeline.get_user_doc_ids(user_id)))
+    source_map = pipeline.get_user_source_paths(user_id)
+    saved_dir = auth_store.get_user_vault_dir(user_id)
+    mem_dir = pipeline.get_user_active_dir(user_id)
+    active_dir = saved_dir or (str(mem_dir) if mem_dir else "")
+
+    details = [
+        DocumentMetadataItem(doc_id=doc_id, source_path=source_map.get(doc_id, doc_id))
+        for doc_id in docs
+    ]
+    source_paths = {doc_id: source_map.get(doc_id, doc_id) for doc_id in docs}
+
+    return DocumentListResponse(
+        documents=docs,
+        tables=sorted(tables),
+        active_source_dir=active_dir,
+        document_details=details,
+        source_paths=source_paths,
+    )
+
 
 def _serialize_audit_report(
     pipeline: TrustRAGPipeline,
@@ -266,7 +372,6 @@ def _serialize_audit_report(
     target_thread_id: Optional[str] = None,
 ) -> ChatResponse:
     """Serialize pipeline TrustAuditReport and execution state into complete API contract."""
-    # 1. Grounding mode & source attribution
     raw_mode = report.grounding_mode
     if hasattr(raw_mode, "value"):
         raw_mode_str = str(raw_mode.value).lower()
@@ -284,14 +389,12 @@ def _serialize_audit_report(
     else:
         source_attribution = "INTERNAL_DOCUMENT_VAULT"
         gap_reason = None
-        # Enforce percentage confidence scale (e.g. 100.0 or 85.5)
         if report.trust_score is not None and report.trust_score > 1.0:
             trust_score = round(float(report.trust_score), 2)
         else:
             trust_score = round(float(report.faithfulness_score) * 100.0, 2)
         verdict = report.verdict or report.action or "PASS"
 
-    # 2. Retrieved context candidates
     contexts_list: List[ContextItem] = []
     top_contexts = getattr(pipeline, "last_retrieved_contexts", []) or []
     for ctx in top_contexts:
@@ -321,7 +424,6 @@ def _serialize_audit_report(
             )
         )
 
-    # 3. Claim-level audits
     audits_list: List[ClaimAuditItem] = []
     for a in report.audits:
         c_id = getattr(a, "claim_id", None) or (a.get("claim_id") if isinstance(a, dict) else "")
@@ -347,7 +449,6 @@ def _serialize_audit_report(
             )
         )
 
-    # 4. Latency breakdown from tracer
     latencies: Dict[str, float] = {}
     events = getattr(pipeline, "last_trace", None) or (pipeline.tracer.get_trace() if hasattr(pipeline, "tracer") else [])
     for ev in events:
@@ -362,7 +463,6 @@ def _serialize_audit_report(
             "verification": 2.10,
         }
 
-    # 5. Physical coordinates provenance map
     serialized_prov: Dict[str, Any] = {}
     if getattr(report, "provenance_map", None):
         for doc_k, coord in report.provenance_map.items():
@@ -373,7 +473,6 @@ def _serialize_audit_report(
             else:
                 serialized_prov[doc_k] = str(coord)
 
-    # 6. Relational DuckDB route inspector (Strict Turn-Level Isolation)
     report_route = getattr(report, "route", None)
     pipe_route = getattr(pipeline, "last_route", None)
 
@@ -390,7 +489,6 @@ def _serialize_audit_report(
         sql_query = None
         tabular_results = None
 
-    # CRITICAL: Whenever route != "DuckDB SQL", strictly enforce None
     if route != "DuckDB SQL":
         sql_query = None
         tabular_results = None
@@ -423,12 +521,12 @@ def _serialize_audit_report(
 
 
 # ------------------------------------------------------------------------------
-# API Endpoints
+# Public Health & Authentication Endpoints
 # ------------------------------------------------------------------------------
 
 @app.get("/api/health", response_model=HealthResponse)
 def health_check() -> HealthResponse:
-    """Health check endpoint returning system status and known document list."""
+    """Public health check probe."""
     pipeline = get_pipeline()
     return HealthResponse(
         status="ok",
@@ -436,60 +534,136 @@ def health_check() -> HealthResponse:
     )
 
 
-def _build_document_list_response(pipeline: TrustRAGPipeline) -> DocumentListResponse:
-    """Build catalog response including active_source_dir and per-document source_path metadata."""
-    tables: List[str] = []
-    if hasattr(pipeline, "tabular_store") and pipeline.tabular_store is not None:
-        tables = pipeline.tabular_store.get_table_names(user_id="default_user", thread_id=None)
+@app.post("/auth/register", response_model=AuthTokenResponse)
+@app.post("/api/auth/register", response_model=AuthTokenResponse)
+def register_user(request: AuthRegisterRequest) -> AuthTokenResponse:
+    """Register a new user account in SQLite (`users.db`) and return a signed JWT token."""
+    auth_store = get_auth_store()
+    try:
+        user = auth_store.create_user(
+            username=request.username,
+            password=request.password,
+            email=request.email,
+            full_name=request.full_name,
+        )
+    except ValueError as e:
+        msg = str(e)
+        code = status.HTTP_409_CONFLICT if "already exists" in msg.lower() else status.HTTP_400_BAD_REQUEST
+        raise HTTPException(status_code=code, detail=msg)
 
-    docs = sorted(list(pipeline.known_doc_ids))
-    source_map = getattr(pipeline, "doc_source_paths", {}) or {}
-    active_dir = str(getattr(pipeline, "active_source_dir", Path("data/raw")))
-
-    details = [
-        DocumentMetadataItem(doc_id=doc_id, source_path=source_map.get(doc_id, doc_id))
-        for doc_id in docs
-    ]
-    source_paths = {doc_id: source_map.get(doc_id, doc_id) for doc_id in docs}
-
-    return DocumentListResponse(
-        documents=docs,
-        tables=sorted(tables),
-        active_source_dir=active_dir,
-        document_details=details,
-        source_paths=source_paths,
+    token = create_access_token(user_id=user.id, username=user.username, email=user.email)
+    return AuthTokenResponse(
+        access_token=token,
+        token_type="bearer",
+        user=AuthUserResponse(
+            id=user.id,
+            username=user.username,
+            email=user.email,
+            full_name=user.full_name,
+            active_source_dir=auth_store.get_user_vault_dir(user.id) or "",
+        ),
     )
 
 
-@app.get("/api/documents", response_model=DocumentListResponse)
-def list_documents() -> DocumentListResponse:
-    """Return catalog of currently indexed documents, source paths, active directory, and registered DuckDB tables."""
+@app.post("/auth/login", response_model=AuthTokenResponse)
+@app.post("/api/auth/login", response_model=AuthTokenResponse)
+def login_user(request: AuthLoginRequest) -> AuthTokenResponse:
+    """Verify user credentials and issue a signed JWT Bearer token."""
+    identifier = (request.username or request.email or "").strip()
+    if not identifier or not request.password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Username (or email) and password are required.",
+        )
+
+    auth_store = get_auth_store()
+    user = auth_store.authenticate_user(identifier, request.password)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username/email or password.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     pipeline = get_pipeline()
-    return _build_document_list_response(pipeline)
+    try:
+        _ensure_user_vault_loaded(pipeline, auth_store, user.id)
+    except Exception as e:
+        print(f"[Auth Login] Warning hydrating vault for '{user.username}': {e}")
+
+    token = create_access_token(user_id=user.id, username=user.username, email=user.email)
+    return AuthTokenResponse(
+        access_token=token,
+        token_type="bearer",
+        user=AuthUserResponse(
+            id=user.id,
+            username=user.username,
+            email=user.email,
+            full_name=user.full_name,
+            active_source_dir=auth_store.get_user_vault_dir(user.id) or "",
+        ),
+    )
+
+
+@app.get("/auth/me", response_model=AuthUserResponse)
+@app.get("/api/auth/me", response_model=AuthUserResponse)
+def get_me(current_user: AuthenticatedUser = Depends(get_current_user)) -> AuthUserResponse:
+    """Return the authenticated user's profile and active vault directory."""
+    auth_store = get_auth_store()
+    return AuthUserResponse(
+        id=current_user.id,
+        username=current_user.username,
+        email=current_user.email,
+        full_name=current_user.full_name,
+        active_source_dir=auth_store.get_user_vault_dir(current_user.id) or "",
+    )
+
+
+# ------------------------------------------------------------------------------
+# Protected Vault & Document Catalog Endpoints
+# ------------------------------------------------------------------------------
+
+@app.get("/api/documents", response_model=DocumentListResponse)
+def list_documents(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> DocumentListResponse:
+    """Return indexed documents, source paths, active directory, and DuckDB tables for the current user."""
+    pipeline = get_pipeline()
+    auth_store = get_auth_store()
+    return _build_document_list_response(pipeline, current_user.id, auth_store)
 
 
 @app.post("/api/documents/refresh", response_model=DocumentListResponse)
-def refresh_documents() -> DocumentListResponse:
-    """Trigger manual re-sync and auto-indexing of active source directory, returning updated document and table catalogs."""
+def refresh_documents(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> DocumentListResponse:
+    """Trigger manual re-sync of the current user's active source directory."""
     pipeline = get_pipeline()
-    raw_dir = getattr(pipeline, "active_source_dir", None) or (Path("data/raw") if Path("data/raw").exists() else Path("data"))
+    auth_store = get_auth_store()
+    raw_dir = auth_store.get_user_vault_dir(current_user.id) or pipeline.get_user_active_dir(current_user.id)
 
-    try:
-        pipeline.ingest_directory(
-            directory_path=str(raw_dir),
-            force_reindex=False,
-            user_id="default_user",
-            thread_id=None,
-        )
-    except Exception as e:
-        print(f"[API Refresh] Warning during manual document refresh: {e}")
+    if raw_dir:
+        try:
+            with _pipeline_lock:
+                pipeline.ingest_directory(
+                    directory_path=str(raw_dir),
+                    force_reindex=False,
+                    clear_previous=False,
+                    user_id=current_user.id,
+                    thread_id=None,
+                )
+        except Exception as e:
+            print(f"[API Refresh] Warning during manual refresh for '{current_user.id}': {e}")
 
-    return _build_document_list_response(pipeline)
+    return _build_document_list_response(pipeline, current_user.id, auth_store)
 
 
 @app.post("/api/vault/set-directory", response_model=VaultDirectoryResponse)
-def set_vault_directory(request: VaultDirectoryRequest) -> VaultDirectoryResponse:
-    """Validate and switch the active Document Vault source directory, ingesting documents and DuckDB tables."""
+def set_vault_directory(
+    request: VaultDirectoryRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> VaultDirectoryResponse:
+    """Validate and switch the active Document Vault folder exclusively for the logged-in user."""
     raw_input = (request.directory_path or "").strip()
     if not raw_input:
         raise HTTPException(status_code=400, detail="directory_path cannot be empty.")
@@ -501,14 +675,17 @@ def set_vault_directory(request: VaultDirectoryRequest) -> VaultDirectoryRespons
         raise HTTPException(status_code=400, detail=f"Path is not a directory: {target_path}")
 
     pipeline = get_pipeline()
+    auth_store = get_auth_store()
+
     try:
-        pipeline.ingest_directory(
-            directory_path=target_path,
-            force_reindex=request.force_reindex,
-            clear_previous=request.clear_previous,
-            user_id="default_user",
-            thread_id=None,
-        )
+        with _pipeline_lock:
+            pipeline.ingest_directory(
+                directory_path=target_path,
+                force_reindex=request.force_reindex,
+                clear_previous=request.clear_previous,
+                user_id=current_user.id,
+                thread_id=None,
+            )
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
@@ -518,100 +695,153 @@ def set_vault_directory(request: VaultDirectoryRequest) -> VaultDirectoryRespons
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to ingest directory '{target_path}': {e}")
 
+    auth_store.set_user_vault_dir(current_user.id, str(target_path))
+
     tables: List[str] = []
     if hasattr(pipeline, "tabular_store") and pipeline.tabular_store is not None:
-        tables = pipeline.tabular_store.get_table_names(user_id="default_user", thread_id=None)
+        tables = pipeline.tabular_store.get_table_names(user_id=current_user.id, thread_id=None)
 
+    user_docs = sorted(list(pipeline.get_user_doc_ids(current_user.id)))
     indexed_files = getattr(pipeline, "last_indexed_file_count", 0)
     if indexed_files == 0:
-        indexed_files = getattr(pipeline, "last_scanned_file_count", len(pipeline.known_doc_ids))
+        indexed_files = getattr(pipeline, "last_scanned_file_count", len(user_docs))
 
     return VaultDirectoryResponse(
         status="ok",
-        active_source_dir=str(getattr(pipeline, "active_source_dir", target_path)),
+        active_source_dir=str(target_path),
         indexed_files=int(indexed_files),
-        documents=sorted(list(pipeline.known_doc_ids)),
+        documents=user_docs,
         tables=sorted(tables),
     )
 
 
+@app.post("/api/upload", response_model=UploadResponse, deprecated=True)
+async def upload_document(
+    file: UploadFile = File(...),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> UploadResponse:
+    """Accept and ingest a file scoped strictly to the authenticated user."""
+    pipeline = get_pipeline()
+
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Uploaded file must have a valid filename.")
+
+    safe_filename = Path(file.filename).name
+    user_upload_dir = Path("data/uploads") / current_user.id
+    user_upload_dir.mkdir(parents=True, exist_ok=True)
+    target_path = user_upload_dir / safe_filename
+
+    try:
+        with open(target_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to save file: {e}")
+    finally:
+        await file.close()
+
+    clean_stem = Path(safe_filename).stem.strip()
+    doc_id = clean_stem or "doc_uploaded"
+
+    try:
+        with _pipeline_lock:
+            chunks = pipeline.ingest_document(
+                file_path=str(target_path),
+                doc_id=doc_id,
+                user_id=current_user.id,
+                thread_id=None,
+                force_reindex=True,
+            )
+        return UploadResponse(
+            filename=safe_filename,
+            chunks_indexed=len(chunks),
+            doc_id=doc_id,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to ingest document: {e}")
+
+
 # ------------------------------------------------------------------------------
-# Chat Thread Session Management Endpoints
+# Protected Per-User Chat Thread & History Endpoints
 # ------------------------------------------------------------------------------
 
 @app.post("/api/threads", response_model=ThreadCreateResponse)
-def create_thread() -> ThreadCreateResponse:
-    """Generate a new thread ID and persist a fresh conversation thread in the database ledger."""
-    pipeline = get_pipeline()
-    ensure_default_user(pipeline.db_repo)
-
+def create_thread(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> ThreadCreateResponse:
+    """Create a fresh chat session owned exclusively by the current user."""
+    auth_store = get_auth_store()
     new_thread_id = f"thread_{uuid.uuid4().hex[:12]}"
-    thread = pipeline.db_repo.create_thread(
-        user_id="default_user",
+    sess = auth_store.create_session(
+        user_id=current_user.id,
         title="New Conversation",
-        thread_id=new_thread_id,
+        session_id=new_thread_id,
     )
     return ThreadCreateResponse(
-        thread_id=thread.id,
-        title=thread.title,
+        thread_id=sess["id"],
+        title=sess["title"],
     )
 
 
 @app.get("/api/threads", response_model=List[ThreadItem])
-def list_threads() -> List[ThreadItem]:
-    """Retrieve all chat threads for default_user, sorted latest first."""
-    pipeline = get_pipeline()
-    ensure_default_user(pipeline.db_repo)
+def list_threads(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> List[ThreadItem]:
+    """Retrieve all chat sessions belonging to the authenticated user."""
+    auth_store = get_auth_store()
+    sessions = auth_store.list_sessions(current_user.id, limit=100)
+    if not sessions:
+        _, scoped_default = _resolve_user_thread_id("default_thread", current_user.id)
+        sess = auth_store.create_session(
+            user_id=current_user.id,
+            title="Default Session",
+            session_id=scoped_default,
+        )
+        sessions = [sess]
 
-    threads = pipeline.db_repo.get_user_threads("default_user", limit=100)
-    if not threads:
-        # Guarantee at least default_thread exists
-        th = pipeline.db_repo.get_thread("default_thread", "default_user")
-        if not th:
-            th = pipeline.db_repo.create_thread(
-                user_id="default_user",
-                title="Default Session",
-                thread_id="default_thread",
-            )
-        threads = [th]
-
+    default_scoped = f"default_thread_{current_user.id}"
     return [
         ThreadItem(
-            thread_id=t.id,
-            title=t.title,
-            created_at=t.created_at.isoformat() if hasattr(t.created_at, "isoformat") else str(t.created_at),
+            thread_id="default_thread" if s["id"] == default_scoped else s["id"],
+            title=s["title"],
+            created_at=s["created_at"],
         )
-        for t in threads
+        for s in sessions
     ]
 
 
 @app.delete("/api/threads/{thread_id}", response_model=ThreadDeleteResponse)
-def delete_thread(thread_id: str) -> ThreadDeleteResponse:
-    """Delete a conversation thread and its associated message history from the database."""
-    pipeline = get_pipeline()
-    deleted = pipeline.db_repo.delete_thread(thread_id, user_id="default_user")
+def delete_thread(
+    thread_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> ThreadDeleteResponse:
+    """Delete a chat session owned by the authenticated user."""
+    auth_store = get_auth_store()
+    _, scoped_id = _resolve_user_thread_id(thread_id, current_user.id)
+    deleted = auth_store.delete_session(scoped_id, user_id=current_user.id)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Thread '{thread_id}' not found.")
-    return ThreadDeleteResponse(
-        status="deleted",
-        thread_id=thread_id,
-    )
+    return ThreadDeleteResponse(status="deleted", thread_id=thread_id)
 
 
 @app.get("/api/threads/{thread_id}/messages")
-def get_thread_messages(thread_id: str) -> List[Dict[str, Any]]:
-    """Return all messages for the specified thread_id with parsed audit reports, trust scores, and candidates."""
-    pipeline = get_pipeline()
-    raw_messages = pipeline.db_repo.get_thread_messages(thread_id, "default_user", limit=100)
+def get_thread_messages(
+    thread_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> List[Dict[str, Any]]:
+    """Return message history for a session owned by the authenticated user."""
+    auth_store = get_auth_store()
+    _, scoped_id = _resolve_user_thread_id(thread_id, current_user.id)
+    if auth_store.session_belongs_to_other_user(scoped_id, current_user.id):
+        raise HTTPException(status_code=404, detail=f"Thread '{thread_id}' not found.")
 
+    raw_messages = auth_store.list_messages(scoped_id, current_user.id, limit=200)
     history: List[Dict[str, Any]] = []
     for msg in raw_messages:
-        audit = msg.audit_report or {}
-        faithfulness = audit.get("faithfulness_score")
-        if faithfulness is not None:
-            t_score = round(float(faithfulness) * 100.0, 2)
-        elif audit.get("trust_score") is not None:
+        audit = msg.get("audit_report") or {}
+        if audit.get("trust_score") is not None:
             t_score = round(float(audit["trust_score"]), 2)
+        elif audit.get("faithfulness_score") is not None:
+            t_score = round(float(audit["faithfulness_score"]) * 100.0, 2)
         else:
             t_score = None
 
@@ -622,19 +852,21 @@ def get_thread_messages(thread_id: str) -> List[Dict[str, Any]]:
 
         history.append(
             {
-                "id": msg.id,
-                "role": msg.role,
-                "content": msg.content,
-                "created_at": msg.created_at.isoformat() if hasattr(msg.created_at, "isoformat") else str(msg.created_at),
+                "id": msg["id"],
+                "role": msg["role"],
+                "content": msg["content"],
+                "created_at": msg["created_at"],
                 "trust_score": t_score,
-                "trust_verdict": audit.get("verdict") or audit.get("action") or "PASS",
+                "trust_verdict": audit.get("trust_verdict") or audit.get("verdict") or audit.get("action") or "PASS",
                 "verdict": audit.get("verdict") or audit.get("action") or "PASS",
                 "grounding_mode": g_mode,
-                "source_attribution": audit.get("source_attribution") or ("OPEN_WORLD_GENERAL_KNOWLEDGE" if g_mode == "open_world_fallback" else "INTERNAL_DOCUMENT_VAULT"),
+                "source_attribution": audit.get("source_attribution") or (
+                    "OPEN_WORLD_GENERAL_KNOWLEDGE" if g_mode == "open_world_fallback" else "INTERNAL_DOCUMENT_VAULT"
+                ),
                 "gap_reason": audit.get("gap_reason"),
-                "citations": msg.citations or [],
-                "contexts": audit.get("contexts", msg.citations or []),
-                "claims": audit.get("audits", []),
+                "citations": msg.get("citations") or [],
+                "contexts": audit.get("contexts", msg.get("citations") or []),
+                "claims": audit.get("audits", audit.get("claims", [])),
                 "audits": audit.get("audits", []),
                 "provenance_map": audit.get("provenance_map", {}),
                 "latency_breakdown": audit.get("latency_breakdown", {}),
@@ -648,56 +880,17 @@ def get_thread_messages(thread_id: str) -> List[Dict[str, Any]]:
 
 
 @app.get("/api/history")
-def get_chat_history(thread_id: Optional[str] = "default_thread") -> List[Dict[str, Any]]:
-    """Backwards-compatible endpoint fetching thread messages (defaulting to default_thread)."""
+def get_chat_history(
+    thread_id: Optional[str] = "default_thread",
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> List[Dict[str, Any]]:
+    """Fetch message history for the authenticated user's session."""
     target = thread_id.strip() if (thread_id and thread_id.strip()) else "default_thread"
-    return get_thread_messages(target)
-
-
-@app.post("/api/upload", response_model=UploadResponse, deprecated=True)
-async def upload_document(file: UploadFile = File(...)) -> UploadResponse:
-    """Accept and ingest a file into TrustRAG vector and tabular storage (Deprecated)."""
-    pipeline = get_pipeline()
-
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="Uploaded file must have a valid filename.")
-
-    raw_dir = Path("data/raw")
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    target_path = raw_dir / file.filename
-
-    # Save uploaded file safely
-    try:
-        with open(target_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to save file: {e}")
-    finally:
-        await file.close()
-
-    # Determine doc_id from stem
-    clean_stem = Path(file.filename).stem.strip()
-    doc_id = clean_stem or "doc_uploaded"
-
-    try:
-        chunks = pipeline.ingest_document(
-            file_path=str(target_path),
-            doc_id=doc_id,
-            user_id="default_user",
-            thread_id=None,
-            force_reindex=True,
-        )
-        return UploadResponse(
-            filename=file.filename,
-            chunks_indexed=len(chunks),
-            doc_id=doc_id,
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to ingest document: {e}")
+    return get_thread_messages(target, current_user=current_user)
 
 
 # ------------------------------------------------------------------------------
-# Query & Chat Execution Endpoints
+# Protected Query & Chat Execution Endpoints
 # ------------------------------------------------------------------------------
 
 @app.post("/api/chat", response_model=ChatResponse)
@@ -706,31 +899,63 @@ async def upload_document(file: UploadFile = File(...)) -> UploadResponse:
 @app.post("/query", response_model=ChatResponse)
 @app.post("/ask", response_model=ChatResponse)
 @app.post("/chat", response_model=ChatResponse)
-def execute_query(request: ChatRequest) -> ChatResponse:
-    """Execute conversational query with coreference resolution, NLI auditing, and Trust Score calculation."""
+def execute_query(
+    request: ChatRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> ChatResponse:
+    """Execute conversational query scoped strictly to the authenticated user's vault & session."""
     query = request.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
-    target_thread_id = request.thread_id.strip() if (request.thread_id and request.thread_id.strip()) else "default_thread"
-    target_user_id = request.user_id.strip() if (request.user_id and request.user_id.strip()) else "default_user"
+    auth_store = get_auth_store()
+    display_thread_id, scoped_thread_id = _resolve_user_thread_id(request.thread_id, current_user.id)
+
+    if auth_store.session_belongs_to_other_user(scoped_thread_id, current_user.id):
+        raise HTTPException(status_code=404, detail=f"Thread '{display_thread_id}' not found.")
+
+    sess = auth_store.get_session(scoped_thread_id, current_user.id)
+    if not sess:
+        sess = auth_store.create_session(
+            user_id=current_user.id,
+            title="New Conversation",
+            session_id=scoped_thread_id,
+        )
+
+    if sess["title"] in ("New Conversation", "New Chat", "Default Session"):
+        title_snippet = query[:30].strip() + ("..." if len(query) > 30 else "")
+        auth_store.update_session_title(scoped_thread_id, current_user.id, title_snippet)
 
     pipeline = get_pipeline()
-    if hasattr(pipeline, "db_repo") and pipeline.db_repo is not None:
-        ensure_default_user(pipeline.db_repo)
+    _ensure_user_vault_loaded(pipeline, auth_store, current_user.id)
 
-        # If thread title is "New Conversation" or "New Chat", auto-update to prompt snippet
-        th = pipeline.db_repo.get_thread(target_thread_id, target_user_id)
-        if th and th.title in ("New Conversation", "New Chat"):
-            title_snippet = query[:30].strip()
-            if len(query) > 30:
-                title_snippet += "..."
-            pipeline.db_repo.update_thread_title(target_thread_id, target_user_id, title_snippet)
+    with _pipeline_lock:
+        if hasattr(pipeline, "db_repo") and pipeline.db_repo is not None:
+            th = pipeline.db_repo.get_thread(scoped_thread_id, current_user.id)
+            if th and th.title in ("New Conversation", "New Chat"):
+                title_snippet = query[:30].strip() + ("..." if len(query) > 30 else "")
+                pipeline.db_repo.update_thread_title(scoped_thread_id, current_user.id, title_snippet)
 
-    report = pipeline.chat(
-        user_query=query,
-        user_id=target_user_id,
-        thread_id=target_thread_id,
+        report = pipeline.chat(
+            user_query=query,
+            user_id=current_user.id,
+            thread_id=scoped_thread_id,
+        )
+        serialized = _serialize_audit_report(pipeline, report, display_thread_id)
+
+    auth_store.add_message(
+        session_id=scoped_thread_id,
+        user_id=current_user.id,
+        role="user",
+        content=query,
+    )
+    auth_store.add_message(
+        session_id=scoped_thread_id,
+        user_id=current_user.id,
+        role="assistant",
+        content=serialized.answer,
+        citations=[c.model_dump() for c in serialized.contexts],
+        audit_report=serialized.model_dump(),
     )
 
-    return _serialize_audit_report(pipeline, report, target_thread_id)
+    return serialized

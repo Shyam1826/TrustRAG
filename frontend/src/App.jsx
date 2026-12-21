@@ -1,18 +1,34 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import Sidebar from './Sidebar';
 import ChatArea from './ChatArea';
+import AuthScreen from './AuthScreen';
 import ProvenanceModal from './ProvenanceModal';
 import TrustAuditDrawer from './TrustAuditDrawer';
 import EvidenceInspectorDrawer from './EvidenceInspectorDrawer';
 import './App.css';
 
+const TOKEN_STORAGE_KEY = 'trustrag_jwt_token';
+const USER_STORAGE_KEY = 'trustrag_auth_user';
+
 export default function App() {
+  const [token, setToken] = useState(() => localStorage.getItem(TOKEN_STORAGE_KEY) || '');
+  const [currentUser, setCurrentUser] = useState(() => {
+    try {
+      const raw = localStorage.getItem(USER_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [authChecking, setAuthChecking] = useState(() => Boolean(localStorage.getItem(TOKEN_STORAGE_KEY)));
+  const [authNotice, setAuthNotice] = useState(null);
+
   const [threads, setThreads] = useState([]);
   const [activeThreadId, setActiveThreadId] = useState('default_thread');
   const [messages, setMessages] = useState([]);
   const [documents, setDocuments] = useState([]);
   const [tables, setTables] = useState([]);
-  const [activeSourceDir, setActiveSourceDir] = useState('data/raw');
+  const [activeSourceDir, setActiveSourceDir] = useState('');
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshStatus, setRefreshStatus] = useState(null);
@@ -20,76 +36,181 @@ export default function App() {
   const [folderFeedback, setFolderFeedback] = useState(null);
 
   // Inspector & Modal State
-  const [activeProvenance, setActiveProvenance] = useState(null); // { docKey, coordinate }
-  const [activeAudit, setActiveAudit] = useState(null); // message / audit data
-  const [activeEvidence, setActiveEvidence] = useState(null); // { contexts, activeDocKey, provenanceMap }
+  const [activeProvenance, setActiveProvenance] = useState(null);
+  const [activeAudit, setActiveAudit] = useState(null);
+  const [activeEvidence, setActiveEvidence] = useState(null);
 
   const API_BASE = '/api';
 
-  // Fetch initial catalogs and thread list
-  const fetchCatalogs = async () => {
-    try {
-      const res = await fetch(`${API_BASE}/documents`);
-      if (res.ok) {
-        const data = await res.json();
-        setDocuments(data.documents || []);
-        setTables(data.tables || []);
-        if (data.active_source_dir) {
-          setActiveSourceDir(data.active_source_dir);
+  const resetWorkspaceState = useCallback(() => {
+    setThreads([]);
+    setActiveThreadId('default_thread');
+    setMessages([]);
+    setDocuments([]);
+    setTables([]);
+    setActiveSourceDir('');
+    setFolderFeedback(null);
+    setRefreshStatus(null);
+    setActiveProvenance(null);
+    setActiveAudit(null);
+    setActiveEvidence(null);
+  }, []);
+
+  const handleUnauthorized = useCallback(
+    (notice = 'Session expired. Please sign in again.') => {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      localStorage.removeItem(USER_STORAGE_KEY);
+      setToken('');
+      setCurrentUser(null);
+      resetWorkspaceState();
+      if (notice) {
+        setAuthNotice(notice);
+      }
+    },
+    [resetWorkspaceState]
+  );
+
+  const handleLogout = useCallback(() => {
+    handleUnauthorized(null);
+  }, [handleUnauthorized]);
+
+  const authFetch = useCallback(
+    async (url, options = {}, explicitToken = null) => {
+      const activeToken = explicitToken || token;
+      const headers = {
+        ...(options.headers || {}),
+        ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+      };
+      const res = await fetch(url, { ...options, headers });
+      if (res.status === 401) {
+        handleUnauthorized('Your session is invalid or expired. Please sign in again.');
+      }
+      return res;
+    },
+    [token, handleUnauthorized]
+  );
+
+  const fetchCatalogs = useCallback(
+    async (explicitToken = null) => {
+      try {
+        const res = await authFetch(`${API_BASE}/documents`, {}, explicitToken);
+        if (res.ok) {
+          const data = await res.json();
+          setDocuments(data.documents || []);
+          setTables(data.tables || []);
+          setActiveSourceDir(data.active_source_dir || '');
+        }
+      } catch (err) {
+        console.error('Failed to load documents catalog:', err);
+      }
+    },
+    [authFetch]
+  );
+
+  const fetchThreads = useCallback(
+    async (explicitToken = null) => {
+      try {
+        const res = await authFetch(`${API_BASE}/threads`, {}, explicitToken);
+        if (res.ok) {
+          const data = await res.json();
+          setThreads(data || []);
+          return data;
+        }
+      } catch (err) {
+        console.error('Failed to load conversation threads:', err);
+      }
+      return [];
+    },
+    [authFetch]
+  );
+
+  const fetchThreadMessages = useCallback(
+    async (threadId, explicitToken = null) => {
+      if (!threadId) return;
+      try {
+        const res = await authFetch(
+          `${API_BASE}/threads/${encodeURIComponent(threadId)}/messages`,
+          {},
+          explicitToken
+        );
+        if (res.ok) {
+          const hist = await res.json();
+          const sanitizedHist = (hist || []).map((m) => ({
+            ...m,
+            route: m.route || 'Hybrid Narrative',
+            sql_query: m.route === 'DuckDB SQL' ? m.sql_query || null : null,
+            tabular_results: m.route === 'DuckDB SQL' ? m.tabular_results || null : null,
+          }));
+          setMessages(sanitizedHist);
+        }
+      } catch (err) {
+        console.error(`Failed to load messages for thread ${threadId}:`, err);
+      }
+    },
+    [authFetch]
+  );
+
+  // Verify stored JWT on startup & hydrate active user session
+  useEffect(() => {
+    let cancelled = false;
+
+    const bootstrapSession = async () => {
+      if (!token) {
+        setAuthChecking(false);
+        return;
+      }
+      setAuthChecking(true);
+      try {
+        const res = await fetch(`${API_BASE}/auth/me`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (cancelled) return;
+        if (res.status === 401) {
+          handleUnauthorized(null);
+          return;
+        }
+        if (res.ok) {
+          const me = await res.json();
+          setCurrentUser(me);
+          localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(me));
+          setActiveSourceDir(me.active_source_dir || '');
+          await fetchCatalogs(token);
+          const thList = await fetchThreads(token);
+          if (!cancelled) {
+            const initialThread = thList && thList.length > 0 ? thList[0].thread_id : 'default_thread';
+            setActiveThreadId(initialThread);
+            await fetchThreadMessages(initialThread, token);
+          }
+        }
+      } catch (err) {
+        console.error('Failed to verify session:', err);
+      } finally {
+        if (!cancelled) {
+          setAuthChecking(false);
         }
       }
-    } catch (err) {
-      console.error('Failed to load documents catalog:', err);
-    }
-  };
+    };
 
-  const fetchThreads = async () => {
-    try {
-      const res = await fetch(`${API_BASE}/threads`);
-      if (res.ok) {
-        const data = await res.json();
-        setThreads(data || []);
-        return data;
-      }
-    } catch (err) {
-      console.error('Failed to load conversation threads:', err);
-    }
-    return [];
-  };
+    bootstrapSession();
+    return () => {
+      cancelled = true;
+    };
+  }, [token, fetchCatalogs, fetchThreads, fetchThreadMessages, handleUnauthorized]);
 
-  const fetchThreadMessages = async (threadId) => {
-    if (!threadId) return;
-    try {
-      const res = await fetch(`${API_BASE}/threads/${encodeURIComponent(threadId)}/messages`);
-      if (res.ok) {
-        const hist = await res.json();
-        const sanitizedHist = (hist || []).map((m) => ({
-          ...m,
-          route: m.route || 'Hybrid Narrative',
-          sql_query: m.route === 'DuckDB SQL' ? (m.sql_query || null) : null,
-          tabular_results: m.route === 'DuckDB SQL' ? (m.tabular_results || null) : null,
-        }));
-        setMessages(sanitizedHist);
-      }
-    } catch (err) {
-      console.error(`Failed to load messages for thread ${threadId}:`, err);
-    }
+  const handleAuthSuccess = async (newToken, userObj) => {
+    resetWorkspaceState();
+    setAuthNotice(null);
+    localStorage.setItem(TOKEN_STORAGE_KEY, newToken);
+    localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(userObj));
+    setCurrentUser(userObj);
+    setActiveSourceDir(userObj.active_source_dir || '');
+    setToken(newToken);
   };
-
-  // Initial Bootstrap
-  useEffect(() => {
-    fetchCatalogs();
-    fetchThreads().then((thList) => {
-      const initialThread = thList && thList.length > 0 ? thList[0].thread_id : 'default_thread';
-      setActiveThreadId(initialThread);
-      fetchThreadMessages(initialThread);
-    });
-  }, []);
 
   // Handle Thread Creation ("New Chat")
   const handleNewChat = async () => {
     try {
-      const res = await fetch(`${API_BASE}/threads`, { method: 'POST' });
+      const res = await authFetch(`${API_BASE}/threads`, { method: 'POST' });
       if (res.ok) {
         const newThread = await res.json();
         setThreads((prev) => [
@@ -115,14 +236,13 @@ export default function App() {
   // Handle Deleting a Thread
   const handleDeleteThread = async (threadId) => {
     try {
-      const res = await fetch(`${API_BASE}/threads/${encodeURIComponent(threadId)}`, {
+      const res = await authFetch(`${API_BASE}/threads/${encodeURIComponent(threadId)}`, {
         method: 'DELETE',
       });
       if (res.ok) {
         const updated = threads.filter((t) => t.thread_id !== threadId);
         setThreads(updated);
 
-        // If active thread was deleted, transition to next thread or create new
         if (threadId === activeThreadId) {
           if (updated.length > 0) {
             const nextThreadId = updated[0].thread_id;
@@ -143,18 +263,16 @@ export default function App() {
     setRefreshing(true);
     setRefreshStatus(null);
     try {
-      const res = await fetch(`${API_BASE}/documents/refresh`, {
+      const res = await authFetch(`${API_BASE}/documents/refresh`, {
         method: 'POST',
       });
       if (res.ok) {
         const data = await res.json();
         setDocuments(data.documents || []);
         setTables(data.tables || []);
-        if (data.active_source_dir) {
-          setActiveSourceDir(data.active_source_dir);
-        }
+        setActiveSourceDir(data.active_source_dir || '');
         setRefreshStatus(`Vault synced (${data.documents?.length || 0} doc${data.documents?.length === 1 ? '' : 's'})`);
-      } else {
+      } else if (res.status !== 401) {
         setRefreshStatus('Sync failed');
       }
     } catch (err) {
@@ -177,7 +295,7 @@ export default function App() {
     setLoadingFolder(true);
     setFolderFeedback(null);
     try {
-      const res = await fetch(`${API_BASE}/vault/set-directory`, {
+      const res = await authFetch(`${API_BASE}/vault/set-directory`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -186,6 +304,7 @@ export default function App() {
           clear_previous: true,
         }),
       });
+      if (res.status === 401) return;
       const data = await res.json();
       if (res.ok) {
         const resolvedDir = data.active_source_dir || trimmedPath;
@@ -219,7 +338,6 @@ export default function App() {
   const handleSendMessage = async (queryText) => {
     if (!queryText.trim()) return;
 
-    // Optimistic user message
     const userMsg = {
       id: `user-${Date.now()}`,
       role: 'user',
@@ -231,7 +349,7 @@ export default function App() {
     setLoading(true);
 
     try {
-      const res = await fetch(`${API_BASE}/chat`, {
+      const res = await authFetch(`${API_BASE}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -239,6 +357,8 @@ export default function App() {
           thread_id: activeThreadId || 'default_thread',
         }),
       });
+
+      if (res.status === 401) return;
 
       if (res.ok) {
         const data = await res.json();
@@ -264,11 +384,9 @@ export default function App() {
           created_at: new Date().toISOString(),
         };
         setMessages((prev) => [...prev, assistantMsg]);
-
-        // Auto-refresh thread list so newly synthesized titles update in sidebar
         fetchThreads();
       } else {
-        const err = await res.json();
+        const err = await res.json().catch(() => ({}));
         const errorMsg = {
           id: `err-${Date.now()}`,
           role: 'assistant',
@@ -298,7 +416,6 @@ export default function App() {
     }
   };
 
-  // Open Evidence Inspector for specific citation chip or message
   const handleOpenEvidence = (docKey, coord, targetCtx, message) => {
     setActiveEvidence({
       contexts: message.contexts || message.citations || [],
@@ -307,27 +424,40 @@ export default function App() {
     });
   };
 
-  // Open Evidence Inspector for whole message
   const handleInspectWholeEvidence = (message) => {
     setActiveEvidence({
       contexts: message.contexts || message.citations || [],
-      activeDocKey: (message.contexts && message.contexts.length > 0) ? 'Doc-1' : null,
+      activeDocKey: message.contexts && message.contexts.length > 0 ? 'Doc-1' : null,
       provenanceMap: message.provenance_map || {},
     });
   };
+
+  if (!token || !currentUser) {
+    return <AuthScreen onAuthSuccess={handleAuthSuccess} initialNotice={authNotice} />;
+  }
+
+  if (authChecking) {
+    return (
+      <div className="auth-screen">
+        <div className="auth-card glass-panel auth-loading-card">
+          <p className="auth-subtitle">Verifying TrustRAG session...</p>
+        </div>
+      </div>
+    );
+  }
 
   const activeThreadObj = threads.find((t) => t.thread_id === activeThreadId);
   const activeThreadTitle = activeThreadObj ? activeThreadObj.title : activeThreadId;
 
   return (
     <div className="app-layout">
-      {/* Ambience Background Orbs */}
       <div className="bg-glow-orb" style={{ top: '-100px', left: '-100px', background: '#3b82f6' }} />
       <div className="bg-glow-orb" style={{ bottom: '-150px', right: '-100px', background: '#059669' }} />
 
-      {/* Main Workspace Layout */}
       <div className="layout-grid">
         <Sidebar
+          user={currentUser}
+          onLogout={handleLogout}
           threads={threads}
           activeThreadId={activeThreadId}
           onNewChat={handleNewChat}
@@ -356,7 +486,6 @@ export default function App() {
         />
       </div>
 
-      {/* Evidence Inspector Drawer */}
       {activeEvidence && (
         <EvidenceInspectorDrawer
           isOpen={Boolean(activeEvidence)}
@@ -370,7 +499,6 @@ export default function App() {
         />
       )}
 
-      {/* Trust Audit DeBERTa Claims Drawer */}
       {activeAudit && (
         <TrustAuditDrawer
           isOpen={Boolean(activeAudit)}
@@ -379,7 +507,6 @@ export default function App() {
         />
       )}
 
-      {/* Optional Legacy Coordinate Modal */}
       {activeProvenance && (
         <ProvenanceModal
           docKey={activeProvenance.docKey}

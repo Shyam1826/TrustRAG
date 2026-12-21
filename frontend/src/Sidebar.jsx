@@ -15,9 +15,13 @@ import {
   FolderOpen,
   AlertCircle,
   Loader2,
+  LogOut,
+  User as UserIcon,
 } from 'lucide-react';
 
 export default function Sidebar({
+  user = null,
+  onLogout,
   threads = [],
   activeThreadId = '',
   onNewChat,
@@ -25,7 +29,7 @@ export default function Sidebar({
   onDeleteThread,
   documents = [],
   tables = [],
-  activeSourceDir = 'data/raw',
+  activeSourceDir = '',
   onRefresh,
   refreshing = false,
   refreshStatus = null,
@@ -163,8 +167,8 @@ export default function Sidebar({
           <div className="vault-expanded-content">
             <div className="vault-source-subhint">
               <span>Active:</span>
-              <code className="font-mono vault-source-path" title={activeSourceDir}>
-                {activeSourceDir || 'data/raw'}
+              <code className="font-mono vault-source-path" title={activeSourceDir || 'Not configured'}>
+                {activeSourceDir || 'Not set'}
               </code>
             </div>
 
@@ -267,15 +271,29 @@ export default function Sidebar({
         )}
       </div>
 
-      {/* Footer System Status */}
+      {/* Footer User Identity & Sign Out */}
       <div className="sidebar-footer">
+        <div className="sidebar-user-row">
+          <div className="sidebar-user-badge" title={user?.email || user?.username || 'Signed in user'}>
+            <UserIcon size={13} className="icon-cyan" />
+            <span className="sidebar-username font-mono">{user?.username || 'user'}</span>
+          </div>
+          {onLogout && (
+            <button
+              type="button"
+              className="btn-sign-out"
+              onClick={onLogout}
+              title="Sign out"
+            >
+              <LogOut size={12} />
+              <span>Sign Out</span>
+            </button>
+          )}
+        </div>
         <div className="system-status-indicator">
           <span className="pulse-dot"></span>
           <span>Engine Connected</span>
         </div>
-        <span className="tenant-tag font-mono">
-          {activeThreadId ? activeThreadId.slice(0, 16) : 'default_thread'}
-        </span>
       </div>
     </aside>
   );
