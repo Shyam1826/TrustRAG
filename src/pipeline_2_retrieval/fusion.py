@@ -35,20 +35,22 @@ r"""
 
 4. OUTPUT (OP):
    - list[tuple[str, float]]: List of `(child_id, rrf_score)` candidate tuples.
+   - str: Domain-agnostic expanded query string (`expand_query_terms`).
    - bool: Query intent and high-signal section detection flags (`is_comparative_or_multi_entity_query`, `is_overview_query`, `is_overview_chunk`).
    - Consumed by: `src/pipeline_2_retrieval/reranker.py` and `src/main.py`.
 
 5. LIBRARIES & DEPENDENCIES:
    - collections.defaultdict: Dictionary with default float values for fast score accumulation.
-   - re: Regex pattern matching for comparative and multi-subject intent classification.
-   - typing (Dict, List, Optional, Tuple, Any, Union): Standard type hints.
+   - difflib, re: Fuzzy matching and regex pattern matching for query expansion & intent checks.
+   - typing (Dict, List, Optional, Sequence, Tuple, Any, Union): Standard type hints.
    - src.common.config: Central configuration instance.
 ================================================================================
 """
 
 from collections import defaultdict
+import difflib
 import re
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from src.common.config import config
 
@@ -130,6 +132,129 @@ def is_overview_chunk(text: Optional[str]) -> bool:
     if not text:
         return False
     return bool(_OVERVIEW_CHUNK_REGEX.search(text))
+
+
+_ORDINAL_MAP = {
+    "1st": 1, "first": 1, "1": 1, "i": 1,
+    "2nd": 2, "second": 2, "2": 2, "ii": 2,
+    "3rd": 3, "third": 3, "3": 3, "iii": 3,
+    "4th": 4, "fourth": 4, "4": 4, "iv": 4,
+    "5th": 5, "fifth": 5, "5": 5, "v": 5,
+    "6th": 6, "sixth": 6, "6": 6, "vi": 6,
+    "7th": 7, "seventh": 7, "7": 7, "vii": 7,
+    "8th": 8, "eighth": 8, "8": 8, "viii": 8,
+}
+_INT_TO_ROMAN = {1: "I", 2: "II", 3: "III", 4: "IV", 5: "V", 6: "VI", 7: "VII", 8: "VIII"}
+_INT_TO_ORDINAL = {1: "1st", 2: "2nd", 3: "3rd", 4: "4th", 5: "5th", 6: "6th", 7: "7th", 8: "8th"}
+
+_YEAR_SEM_REGEX = re.compile(
+    r"\b(?:(?P<y1>1st|2nd|3rd|4th|first|second|third|fourth|[1-4]|I{1,3}|IV)\s+year"
+    r"\s+(?P<s1>1st|2nd|first|second|[1-2]|I{1,2})\s+sem(?:ester)?"
+    r"|year\s+(?P<y2>[1-4]|I{1,3}|IV)\s+sem(?:ester)?\s+(?P<s2>[1-2]|I{1,2}))\b",
+    re.IGNORECASE,
+)
+_DASH_YEAR_SEM_REGEX = re.compile(r"\b(?P<y>[1-4]|I{1,3}|IV)-(?P<s>[1-2]|I{1,2})\b")
+_SINGLE_SEM_REGEX = re.compile(
+    r"\b(?:sem(?:ester)?\s*(?P<sn>[1-8]|VIII|VII|VI|V|IV|III|II|I)"
+    r"|(?P<sr>VIII|VII|VI|V|IV|III|II|I|1st|2nd|3rd|[4-8]th)\s+sem(?:ester)?)\b",
+    re.IGNORECASE,
+)
+_ACADEMIC_CONTEXT_REGEX = re.compile(
+    r"\b(?:sem(?:ester)?|year|gpa|sgpa|cgpa|grade|marks|credit|subject|course|transcript|result|backlog)\b",
+    re.IGNORECASE,
+)
+
+
+def expand_query_terms(
+    query: str,
+    indexed_doc_ids: Optional[Sequence[str]] = None,
+    extra_vocab: Optional[Sequence[str]] = None,
+) -> str:
+    """Expand academic/ordinal shorthand and fuzzy-match document typos against vault vocabulary.
+
+    Domain-agnostic expansion appended after the original query text so semantic and lexical
+    retrievers boost recall without altering explicit entities.
+    """
+    if not query or not query.strip():
+        return query or ""
+
+    additions: List[str] = []
+    seen_lower: Set[str] = set(re.findall(r"[a-z0-9_-]+", query.lower()))
+
+    def _add(term: str) -> None:
+        t = term.strip()
+        if t and t.lower() not in seen_lower:
+            additions.append(t)
+            seen_lower.add(t.lower())
+
+    # 1. Academic / ordinal year & semester shorthand equivalence
+    for m in _YEAR_SEM_REGEX.finditer(query):
+        raw_y = (m.group("y1") or m.group("y2") or "").lower()
+        raw_s = (m.group("s1") or m.group("s2") or "").lower()
+        y = _ORDINAL_MAP.get(raw_y)
+        s = _ORDINAL_MAP.get(raw_s)
+        if y and s and 1 <= y <= 4 and 1 <= s <= 2:
+            sem_num = (y - 1) * 2 + s
+            _add(f"{y}-{s}")
+            _add(f"{_INT_TO_ROMAN[y]}-{_INT_TO_ROMAN[s]}")
+            _add(f"Sem {sem_num}")
+            _add(f"Semester {sem_num}")
+            _add(f"{_INT_TO_ROMAN[sem_num]} semester")
+
+    if _ACADEMIC_CONTEXT_REGEX.search(query):
+        for m in _DASH_YEAR_SEM_REGEX.finditer(query):
+            y = _ORDINAL_MAP.get(m.group("y").lower())
+            s = _ORDINAL_MAP.get(m.group("s").lower())
+            if y and s and 1 <= y <= 4 and 1 <= s <= 2:
+                sem_num = (y - 1) * 2 + s
+                _add(f"{_INT_TO_ORDINAL[y]} year {_INT_TO_ORDINAL[s]} semester")
+                _add(f"{y}-{s}")
+                _add(f"{_INT_TO_ROMAN[y]}-{_INT_TO_ROMAN[s]}")
+                _add(f"Sem {sem_num}")
+                _add(f"{_INT_TO_ROMAN[sem_num]} semester")
+
+    for m in _SINGLE_SEM_REGEX.finditer(query):
+        raw_sem = (m.group("sn") or m.group("sr") or "").lower()
+        sem_num = _ORDINAL_MAP.get(raw_sem)
+        if sem_num and 1 <= sem_num <= 8:
+            y = (sem_num - 1) // 2 + 1
+            s = 2 if sem_num % 2 == 0 else 1
+            _add(f"Sem {sem_num}")
+            _add(f"Semester {sem_num}")
+            _add(f"{_INT_TO_ROMAN[sem_num]} semester")
+            _add(f"{y}-{s}")
+            _add(f"{_INT_TO_ROMAN[y]}-{_INT_TO_ROMAN[s]}")
+            _add(f"{_INT_TO_ORDINAL[y]} year {_INT_TO_ORDINAL[s]} semester")
+
+    # 2. Fuzzy typo correction against indexed doc_ids and optional corpus vocabulary
+    vocab: Set[str] = set()
+    if indexed_doc_ids:
+        for doc_id in indexed_doc_ids:
+            for tok in re.findall(r"[a-zA-Z]{4,}", str(doc_id).lower()):
+                vocab.add(tok)
+    if extra_vocab:
+        for tok in extra_vocab:
+            clean_tok = str(tok).strip().lower()
+            if len(clean_tok) >= 4 and clean_tok.isalpha():
+                vocab.add(clean_tok)
+
+    if vocab:
+        vocab_list = sorted(vocab)
+        alpha_tokens = re.findall(r"[a-zA-Z]{3,}", query.lower())
+        for idx in range(len(alpha_tokens) - 1):
+            joined = f"{alpha_tokens[idx]}{alpha_tokens[idx + 1]}"
+            if len(joined) >= 6 and joined in vocab:
+                _add(joined)
+        for q_tok in re.findall(r"[a-zA-Z]{4,}", query.lower()):
+            if q_tok in vocab:
+                continue
+            matches = difflib.get_close_matches(q_tok, vocab_list, n=1, cutoff=0.80)
+            if matches:
+                _add(matches[0])
+
+    if not additions:
+        return query
+    return f"{query.strip()} {' '.join(additions)}"
 
 
 def apply_rrf(
@@ -219,6 +344,11 @@ def apply_rrf(
                 if max_chunks_per_doc is not None
                 else getattr(config.retrieval, "max_chunks_per_doc", 3)
             )
+            # When building a wide pre-rerank candidate pool (top_n >= 25) without an explicit
+            # caller quota override, keep a generous per-document allowance so CrossEncoderReranker
+            # can score deep sections of large PDFs/RTFs before final diversification.
+            if max_chunks_per_doc is None and top_n >= 25:
+                configured_cap = max(configured_cap * 3, 20)
 
             if comparative_intent:
                 dynamic_quota = max(1, top_n // min(num_docs, 4))

@@ -88,6 +88,10 @@ _RTF_SKIP_DESTINATIONS = frozenset({
 _RTF_CHAR_MAP = {
     "par": "\n",
     "line": "\n",
+    "page": "\n\n",
+    "sect": "\n\n",
+    "row": "\n",
+    "cell": " | ",
     "tab": "\t",
     "emdash": "—",
     "endash": "–",
@@ -192,6 +196,11 @@ def _strip_rtf(raw_rtf: str) -> str:
 
                 if word in _RTF_SKIP_DESTINATIONS:
                     stack[-1][1] = True
+                elif word == "bin" and param_str and param_str != "-":
+                    i += max(0, int(param_str))
+                elif word == "pard" and not stack[-1][1]:
+                    if out and not out[-1].endswith("\n"):
+                        out.append("\n")
                 elif word == "uc" and param_str and param_str != "-":
                     stack[-1][0] = max(0, int(param_str))
                 elif word == "u" and param_str and param_str != "-":

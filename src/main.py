@@ -88,7 +88,12 @@ from src.pipeline_1_ingestion.tabular_store import TabularStore
 from src.database.connection import init_db
 from src.database.repository import DatabaseRepository
 from src.pipeline_2_retrieval.conversational_rewriter import ConversationalQueryRewriter
-from src.pipeline_2_retrieval.fusion import apply_rrf, is_comparative_or_multi_entity_query, is_comparative_query
+from src.pipeline_2_retrieval.fusion import (
+    apply_rrf,
+    expand_query_terms,
+    is_comparative_or_multi_entity_query,
+    is_comparative_query,
+)
 from src.pipeline_2_retrieval.gap_detector import KnowledgeGapDetector
 from src.pipeline_2_retrieval.reranker import CrossEncoderReranker
 from src.pipeline_2_retrieval.rewriter import QueryTransformer
@@ -734,6 +739,56 @@ class TrustRAGPipeline:
         self.startup_trace = self.tracer.get_trace()
         return all_indexed
 
+    def _get_user_corpus_vocab(self, user_id: Optional[str] = None) -> List[str]:
+        """Collect distinct alpha tokens from chunks accessible to the given user for fuzzy BM25 fallback."""
+        vocab: Set[str] = set()
+        for chunk in self.all_child_chunks:
+            chunk_uid = getattr(chunk, "user_id", None)
+            if user_id is not None and chunk_uid is not None and chunk_uid != user_id:
+                continue
+            for tok in re.findall(r"[a-zA-Z]{4,}", (chunk.text or "").lower()):
+                vocab.add(tok)
+        return sorted(vocab)
+
+    def _search_sparse_with_expansion(
+        self,
+        clean_query: str,
+        top_k: int,
+        doc_filter: Optional[Union[str, List[str]]],
+        user_id: Optional[str] = None,
+        thread_id: Optional[str] = None,
+    ) -> Tuple[str, List[Tuple[str, int, float]]]:
+        """Run query expansion and sparse BM25 search, retrying with corpus fuzzy matching when BM25 score is low."""
+        doc_ids = list(self.get_user_doc_ids(user_id))
+        expanded_q = expand_query_terms(clean_query, indexed_doc_ids=doc_ids)
+        tokens = [t.lower() for t in re.findall(r"\b\w+\b", expanded_q) if t.strip()]
+
+        if not self.bm25_searcher or not tokens:
+            return expanded_q, []
+
+        sparse_ranks = self.bm25_searcher.search(
+            tokens,
+            top_k=top_k,
+            doc_filter=doc_filter,
+            user_id=user_id,
+            thread_id=thread_id,
+        )
+        max_bm25 = max((score for _, _, score in sparse_ranks), default=0.0)
+        if max_bm25 <= 0.5:
+            corpus_vocab = self._get_user_corpus_vocab(user_id=user_id)
+            fuzzy_q = expand_query_terms(clean_query, indexed_doc_ids=doc_ids, extra_vocab=corpus_vocab)
+            if fuzzy_q != expanded_q:
+                expanded_q = fuzzy_q
+                fuzzy_tokens = [t.lower() for t in re.findall(r"\b\w+\b", fuzzy_q) if t.strip()]
+                sparse_ranks = self.bm25_searcher.search(
+                    fuzzy_tokens,
+                    top_k=top_k,
+                    doc_filter=doc_filter,
+                    user_id=user_id,
+                    thread_id=thread_id,
+                )
+        return expanded_q, sparse_ranks
+
     def _execute_sub_query(
         self,
         sub_q: str,
@@ -755,25 +810,20 @@ class TrustRAGPipeline:
             doc_entity_map=self._get_user_entity_map(user_id),
         )
         sub_clean_q = self.rewriter.transform(sub_q, entities_to_strip=sub_matched_entities)
-        sub_tokens = [t.lower() for t in sub_clean_q.split() if t.strip()]
+        expanded_sub_q, sparse_ranks = self._search_sparse_with_expansion(
+            sub_clean_q,
+            top_k=top_k,
+            doc_filter=sub_doc_filter,
+            user_id=user_id,
+            thread_id=thread_id,
+        )
 
         dense_ranks: List[Tuple[str, int, float]] = []
-        sparse_ranks: List[Tuple[str, int, float]] = []
-
         if self.all_child_chunks or (self.local_store and self.local_store.client):
             dense_ranks = retrieve_dense(
-                sub_clean_q,
+                expanded_sub_q,
                 self.embedder,
                 self.local_store.client,
-                top_k=top_k,
-                doc_filter=sub_doc_filter,
-                user_id=user_id,
-                thread_id=thread_id,
-            )
-
-        if self.bm25_searcher and sub_tokens:
-            sparse_ranks = self.bm25_searcher.search(
-                sub_tokens,
                 top_k=top_k,
                 doc_filter=sub_doc_filter,
                 user_id=user_id,
@@ -807,7 +857,6 @@ class TrustRAGPipeline:
                 doc_entity_map=self._get_user_entity_map(user_id),
             )
             clean_query = self.rewriter.transform(user_query, entities_to_strip=matched_entities)
-            query_tokens = [t.lower() for t in clean_query.split() if t.strip()]
             with self._timing_lock:
                 self._stage_query_rewrite_ms += (time.perf_counter() - t_qrw) * 1000.0
 
@@ -815,20 +864,18 @@ class TrustRAGPipeline:
         sparse_results: List[Tuple[str, int, float]] = []
 
         with self.tracer.trace_step("Dense/Sparse Search", "src/pipeline_2_retrieval/search_dense.py", "search"):
+            expanded_query, sparse_results = self._search_sparse_with_expansion(
+                clean_query,
+                top_k=top_k_dense,
+                doc_filter=doc_filter,
+                user_id=user_id,
+                thread_id=thread_id,
+            )
             if self.all_child_chunks or (self.local_store and self.local_store.client):
                 dense_results = retrieve_dense(
-                    clean_query,
+                    expanded_query,
                     self.embedder,
                     self.local_store.client,
-                    top_k=top_k_dense,
-                    doc_filter=doc_filter,
-                    user_id=user_id,
-                    thread_id=thread_id,
-                )
-
-            if self.bm25_searcher and query_tokens:
-                sparse_results = self.bm25_searcher.search(
-                    query_tokens,
                     top_k=top_k_dense,
                     doc_filter=doc_filter,
                     user_id=user_id,
@@ -1034,14 +1081,65 @@ class TrustRAGPipeline:
                 with self._timing_lock:
                     self._stage_rerank_ms += (time.perf_counter() - t_rerank) * 1000.0
 
+        # Guard against single-token filename/image lockouts (e.g. "transformer.png" shadowing paper PDF):
+        # if scoped retrieval returned weak or insufficient evidence, widen to global unconstrained search.
+        max_scoped_score = max((c.score for c in narrative_candidates), default=-10.0)
+        if doc_filter and (not narrative_candidates or max_scoped_score < 0.5 or (len(narrative_candidates) == 1 and max_scoped_score < 2.5)):
+            global_query = self.rewriter.transform(user_query)
+            expanded_global_q, g_sparse = self._search_sparse_with_expansion(
+                global_query,
+                top_k=top_k_dense,
+                doc_filter=None,
+                user_id=user_id,
+                thread_id=thread_id,
+            )
+            g_dense: List[Tuple[str, int, float]] = []
+            if self.all_child_chunks or (self.local_store and self.local_store.client):
+                g_dense = retrieve_dense(
+                    expanded_global_q,
+                    self.embedder,
+                    self.local_store.client,
+                    top_k=top_k_dense,
+                    doc_filter=None,
+                    user_id=user_id,
+                    thread_id=thread_id,
+                )
+            if g_dense or g_sparse:
+                g_fused = apply_rrf(
+                    dense_ranks=g_dense,
+                    sparse_ranks=g_sparse,
+                    k=config.retrieval.rrf_k,
+                    top_n=top_k_dense,
+                    child_chunk_map=self.child_chunk_map,
+                    query=global_query,
+                    is_comparative=is_comp,
+                    doc_filter=None,
+                    user_id=user_id,
+                    thread_id=thread_id,
+                )
+                g_cids = [cid for cid, _ in g_fused]
+                g_reranked = self.reranker.rerank_and_resolve(
+                    query=global_query,
+                    candidate_child_ids=g_cids,
+                    child_chunk_map=self.child_chunk_map,
+                    local_store=self.local_store,
+                    top_k=top_k_rerank,
+                    doc_filter=None,
+                    is_comparative=is_comp,
+                    user_id=user_id,
+                    thread_id=thread_id,
+                )
+                if g_reranked and max((c.score for c in g_reranked), default=-10.0) > max_scoped_score:
+                    narrative_candidates = g_reranked
+
         # Merge candidates: tabular candidates + narrative candidates
         if deduped_tabular and narrative_candidates:
             self.last_route = "DuckDB SQL | Hybrid Narrative"
             merged = deduped_tabular + narrative_candidates
-            return merged[:top_k_rerank]
+            return merged[:max(top_k_rerank, len(deduped_tabular))]
         elif deduped_tabular:
             self.last_route = "DuckDB SQL"
-            return deduped_tabular[:top_k_rerank]
+            return deduped_tabular[:15]
         else:
             self.last_route = "Hybrid Narrative"
             return narrative_candidates
@@ -1154,14 +1252,18 @@ class TrustRAGPipeline:
             t_gen_start = time.perf_counter()
             # 2. Taxonomy-Strict Prompt Construction & Context Compaction
             with self.tracer.trace_step("Context Compaction", "src/pipeline_3_generation/compaction.py", "compact"):
-                prompt = build_rag_prompt(query=user_query.strip(), contexts=top_contexts)
+                prompt = build_rag_prompt(
+                    query=user_query.strip(),
+                    contexts=top_contexts,
+                    max_context_chars=getattr(config.generation, "max_context_chars", 8000),
+                )
 
             # 3. Closed-World Draft Generation
             with self.tracer.trace_step("Answer Generation", "src/pipeline_3_generation/generator.py", "generate_answer"):
                 draft_text = self.generator.generate_answer(prompt)
 
             # Check if closed-world generator outputs an uninformative refusal response
-            if self.gap_detector.is_refusal_response(draft_text):
+            if self.gap_detector.is_refusal_response(draft_text, query=user_query, contexts=top_contexts):
                 gap_detected = True
                 gap_reason = "CLOSED_WORLD_REFUSAL"
             generate_ms += (time.perf_counter() - t_gen_start) * 1000.0

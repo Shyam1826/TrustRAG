@@ -39,6 +39,7 @@ from src.pipeline_2_retrieval.search_dense import DenseSearcher, retrieve_dense
 from src.pipeline_2_retrieval.search_sparse import BM25Searcher
 from src.pipeline_2_retrieval.fusion import (
     apply_rrf,
+    expand_query_terms,
     is_comparative_query,
     is_overview_chunk,
     is_overview_query,
@@ -602,6 +603,43 @@ def test_reranker_overview_section_boost_and_low_score_guard():
     assert resolved[0].score == pytest.approx(1.75)
     assert resolved[1].score == pytest.approx(1.4)
     assert resolved[2].score == pytest.approx(-6.5)
+
+
+def test_query_expansion_shorthand_and_fuzzy_filenames(tmp_path):
+    """Verify domain-agnostic ordinal/semester expansion and fuzzy filename matching."""
+    expanded_acad = expand_query_terms("What subjects are in 3rd year 2nd semester?")
+    for expected in ("3-2", "III-II", "Sem 6", "VI semester"):
+        assert expected in expanded_acad
+
+    expanded_reverse = expand_query_terms("List grades for 3-2 semester")
+    assert "3rd year 2nd semester" in expanded_reverse
+    assert "VI semester" in expanded_reverse
+
+    expanded_typo = expand_query_terms(
+        "What does the accepatance document state?",
+        indexed_doc_ids=["offer_acceptance_letter", "academic_transcript"],
+    )
+    assert "acceptance" in expanded_typo.lower()
+
+    # Multi-section RTF parsing yields distinct chunks across sections
+    from src.pipeline_1_ingestion.reader import read_document
+
+    rtf_path = tmp_path / "sample_license.rtf"
+    rtf_path.write_text(
+        r"{\rtf1\ansi\deff0"
+        r"\pard Section 3 Grant of Patent License\par "
+        + (r"Each Contributor hereby grants You a perpetual worldwide patent license under Patent Claims. " * 25)
+        + r"\par\pard Section 4 Redistribution\par "
+        + (r"You may reproduce and distribute copies of the Work provided that You include a copy of this License. " * 25)
+        + r"}",
+        encoding="utf-8",
+    )
+    pages = read_document(rtf_path)
+    assert len(pages) == 1
+    parents, children = create_hierarchical_chunks(pages, doc_id="sample_license")
+    assert len(parents) >= 2
+    assert any("Section 3" in p.text for p in parents)
+    assert any("Section 4" in p.text for p in parents)
 
 
 

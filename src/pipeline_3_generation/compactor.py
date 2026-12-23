@@ -60,9 +60,11 @@ from src.common.config import config
 from src.common.schemas import RetrievalCandidate
 from src.pipeline_2_retrieval.fusion import is_comparative_or_multi_entity_query
 
-DEFAULT_MAX_COMPACT_CHARS = 4000
+DEFAULT_MAX_COMPACT_CHARS = 7500
 DEFAULT_MAX_TOKEN_BUDGET = 1800
 COMPARATIVE_MAX_TOKEN_BUDGET = 2800
+TABULAR_MAX_COMPACT_CHARS = 12000
+TABULAR_MAX_TOKEN_BUDGET = 3200
 
 
 class ContextCompactor:
@@ -93,11 +95,17 @@ class ContextCompactor:
         return max(words, chars_est)
 
     def _extract_query_tokens(self, query: str) -> Set[str]:
-        """Extract significant lowercase alphanumeric query tokens."""
+        """Extract significant lowercase alphanumeric query tokens plus joined PDF compound pairs."""
         if not query:
             return set()
-        tokens = re.findall(r"[a-zA-Z0-9_-]+", query.lower())
-        return {t for t in tokens if len(t) >= 3 and t not in self.stop_words}
+        raw_tokens = re.findall(r"[a-zA-Z0-9_-]+", query.lower())
+        result = {t for t in raw_tokens if len(t) >= 3 and t not in self.stop_words}
+        alpha = [t for t in raw_tokens if t.isalpha() and len(t) >= 3]
+        for idx in range(len(alpha) - 1):
+            joined = f"{alpha[idx]}{alpha[idx + 1]}"
+            if len(joined) >= 6:
+                result.add(joined)
+        return result
 
     def compact_candidate(
         self,
@@ -205,7 +213,7 @@ class ContextCompactor:
             narrative_matches = [m for m in scored_matches if not m[2]]
             if narrative_matches:
                 narrative_matches.sort(key=lambda x: x[0], reverse=True)
-                max_match_count = 1 if tight else min(4, len(narrative_matches))
+                max_match_count = min(2, len(narrative_matches)) if tight else min(7, len(narrative_matches))
                 top_narrative = narrative_matches[:max_match_count]
                 for _, m_idx, _ in top_narrative:
                     selected_indices.add(m_idx)
@@ -306,11 +314,20 @@ class ContextCompactor:
             return []
 
         effective_token_budget = self.resolve_token_budget(query, contexts, max_token_budget=max_token_budget)
-        effective_max_chars = (
-            max(max_total_chars, effective_token_budget * 4)
-            if (effective_token_budget > DEFAULT_MAX_TOKEN_BUDGET and max_total_chars == DEFAULT_MAX_COMPACT_CHARS)
-            else max_total_chars
+        has_tabular = any(
+            getattr(c, "match_type", None) == "tabular_sql"
+            or (c.section_name and c.section_name.startswith("Table:"))
+            for c in contexts
         )
+        if has_tabular:
+            effective_token_budget = max(effective_token_budget, TABULAR_MAX_TOKEN_BUDGET)
+            effective_max_chars = max(max_total_chars, TABULAR_MAX_COMPACT_CHARS)
+        else:
+            effective_max_chars = (
+                max(max_total_chars, effective_token_budget * 4)
+                if (effective_token_budget > DEFAULT_MAX_TOKEN_BUDGET and max_total_chars == DEFAULT_MAX_COMPACT_CHARS)
+                else max_total_chars
+            )
 
         compacted_list: List[RetrievalCandidate] = []
         current_chars = 0
@@ -323,18 +340,22 @@ class ContextCompactor:
 
             # Check if adding this candidate exceeds budget
             if current_tokens + cand_tok > effective_token_budget or current_chars + cand_len > effective_max_chars:
-                if idx > 2:
-                    break
-                else:
-                    # For top-2 candidates, attempt tighter window compaction
+                if idx == 1:
                     tight_cand = self.compact_candidate(query, candidate, tight=True)
-                    t_len = len(tight_cand.text)
-                    t_tok = self.estimate_tokens(tight_cand.text)
-                    if (current_tokens + t_tok <= effective_token_budget and current_chars + t_len <= effective_max_chars) or idx == 1:
-                        compacted_list.append(tight_cand)
-                        current_chars += t_len
-                        current_tokens += t_tok
-                    break
+                    compacted_list.append(tight_cand)
+                    current_chars += len(tight_cand.text)
+                    current_tokens += self.estimate_tokens(tight_cand.text)
+                    continue
+
+                tight_cand = self.compact_candidate(query, candidate, tight=True)
+                t_len = len(tight_cand.text)
+                t_tok = self.estimate_tokens(tight_cand.text)
+                if current_tokens + t_tok <= effective_token_budget and current_chars + t_len <= effective_max_chars:
+                    compacted_list.append(tight_cand)
+                    current_chars += t_len
+                    current_tokens += t_tok
+                    continue
+                break
 
             compacted_list.append(compacted)
             current_chars += cand_len

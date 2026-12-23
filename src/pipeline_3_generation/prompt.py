@@ -60,7 +60,7 @@ from src.pipeline_3_generation.compactor import ContextCompactor
 FALLBACK_INSUFFICIENT_INFO = (
     "The provided documentation does not contain sufficient information to answer."
 )
-DEFAULT_MAX_CONTEXT_CHARS = 4000
+DEFAULT_MAX_CONTEXT_CHARS = 8000
 
 
 def build_rag_prompt(
@@ -81,6 +81,9 @@ def build_rag_prompt(
     compactor = ContextCompactor()
     compacted_candidates = compactor.compact_contexts(query, contexts, max_total_chars=max_context_chars)
 
+    has_tabular = any(getattr(c, "match_type", None) == "tabular_sql" for c in compacted_candidates)
+    effective_xml_chars = max(max_context_chars, 12000) if has_tabular else max_context_chars
+
     context_blocks: List[str] = []
     current_char_count = 0
 
@@ -92,7 +95,7 @@ def build_rag_prompt(
             f"  </document>"
         )
         # Enforce budget guard: stop appending if we exceed the budget and have at least 2 passages
-        if current_char_count + len(doc_xml) > max_context_chars and idx > 2:
+        if current_char_count + len(doc_xml) > effective_xml_chars and idx > 2:
             break
         context_blocks.append(doc_xml)
         current_char_count += len(doc_xml)

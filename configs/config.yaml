@@ -25,10 +25,10 @@ chunking:
   overlap: 50
 
 retrieval:
-  top_k_dense: 30
-  top_k_rerank: 8           # <-- Reduced from 10 to 6 (keeps top reranked context concise)
+  top_k_dense: 45
+  top_k_rerank: 10
   rrf_k: 60
-  max_chunks_per_doc: 3
+  max_chunks_per_doc: 5
   enable_document_diversification: true
   custom_stop_words: []
 
@@ -47,7 +47,7 @@ generation:
   provider: "groq"
   groq_model: "qwen/qwen3.8-27b"
   gemini_model: "gemini-1.5-flash"
-  max_context_chars: 4000      # <-- Hard context ceiling (<2,500 tokens)
+  max_context_chars: 8000      # <-- Supports multi-section docs & grouped DuckDB rows
 
 database:
   url: "sqlite:///data/trustrag.db"

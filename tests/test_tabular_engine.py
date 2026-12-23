@@ -390,3 +390,30 @@ def test_schema_driven_routing_and_messy_table_ingestion(tmp_path: Path) -> None
         thread_id="main",
     ) is False
     store.close()
+
+
+def test_grouped_duckdb_rows_not_truncated_by_compactor_or_prompt() -> None:
+    """Verify 6-row grouped DuckDB SQL results survive compaction and prompt XML serialization intact."""
+    from src.pipeline_3_generation.compactor import ContextCompactor
+    from src.pipeline_3_generation.prompt import build_rag_prompt
+
+    store = TabularStore(db_path=":memory:")
+    departments = ["Engineering", "Finance", "HR", "Legal", "Operations", "Security"]
+    rows_data = [{"Department": d, "Tier": f"T{idx + 1}", "Cost": (idx + 1) * 100} for idx, d in enumerate(departments) for _ in range(2)]
+    df = pd.DataFrame(rows_data)
+    store.register_table_from_dataframe(df, table_name="dept_costs", doc_id="dept_costs")
+    engine = TabularQueryEngine(tabular_store=store)
+
+    grouped = store.execute_query('SELECT "Department", COUNT(*) AS "count_of_entries" FROM dept_costs GROUP BY "Department" ORDER BY "Department";')
+    assert len(grouped) == 6
+    candidates = engine.serialize_rows_to_candidates(grouped, table_name="dept_costs")
+    assert len(candidates) == 6
+
+    compacted = ContextCompactor().compact_contexts("Count entries per Department", candidates)
+    assert len(compacted) == 6
+
+    prompt = build_rag_prompt("Count entries per Department", compacted)
+    for dept in departments:
+        assert dept in prompt
+    assert '<document id="Doc-6"' in prompt
+    store.close()

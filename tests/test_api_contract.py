@@ -51,6 +51,7 @@ from src.api import app, set_auth_store, set_pipeline
 from src.auth import AuthStore
 from src.common.schemas import GroundingMode, ProvenanceCoordinate, RetrievalCandidate
 from src.main import TrustRAGPipeline
+from src.pipeline_1_ingestion.manifest import IngestionManifest
 
 
 class MockNLIVerifier:
@@ -81,7 +82,12 @@ def client(tmp_path_factory) -> TestClient:
     auth_store = AuthStore(db_path=tmp_dir / "users.db")
     set_auth_store(auth_store)
 
-    mock_pipeline = TrustRAGPipeline(generator_type="mock", qdrant_location=":memory:")
+    mock_pipeline = TrustRAGPipeline(
+        generator_type="mock",
+        qdrant_location=":memory:",
+        manifest=IngestionManifest(manifest_path=tmp_dir / "manifest.json"),
+        vault_state_path=tmp_dir / "vault_state.json",
+    )
     mock_pipeline.nli_verifier = MockNLIVerifier()
     set_pipeline(mock_pipeline)
 

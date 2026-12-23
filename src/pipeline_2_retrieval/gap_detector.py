@@ -45,6 +45,7 @@ import re
 from typing import Any, List, Optional, Sequence, Set, Tuple
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
 
+from src.pipeline_2_retrieval.fusion import expand_query_terms
 from src.pipeline_3_generation.prompt import FALLBACK_INSUFFICIENT_INFO
 
 
@@ -126,7 +127,9 @@ class KnowledgeGapDetector:
         scores = [self._get_candidate_score(c) for c in contexts]
         all_low_scores = all(s < min_confidence_floor for s in scores)
 
-        query_tokens = self._extract_query_tokens(query)
+        context_doc_ids = [str(getattr(c, "doc_id", "")) for c in contexts if getattr(c, "doc_id", None)]
+        expanded_q = expand_query_terms(query, indexed_doc_ids=context_doc_ids)
+        query_tokens = self._extract_query_tokens(expanded_q)
 
         if not query_tokens:
             if all_low_scores:
@@ -150,7 +153,12 @@ class KnowledgeGapDetector:
 
         return False, "SUFFICIENT_EVIDENCE"
 
-    def is_refusal_response(self, draft_text: str) -> bool:
+    def is_refusal_response(
+        self,
+        draft_text: str,
+        query: Optional[str] = None,
+        contexts: Optional[Sequence[Any]] = None,
+    ) -> bool:
         """Evaluate whether a generated draft is an uninformative refusal response.
 
         A draft is only flagged as an uninformative refusal if it is genuinely devoid
@@ -205,6 +213,17 @@ class KnowledgeGapDetector:
         # DO NOT treat it as a refusal simply because it contains cautious phrasing.
         if (len(stripped) > 200 or len(cleaned_tokens) >= 10) and (has_digits_or_numbers or has_citations):
             return False
+
+        # When retrieved vault contexts overlap expanded query entities/documents and the draft
+        # provides cited factual statements alongside a cautious hedge, preserve Closed-World grounding.
+        if contexts and query and has_citations and len(cleaned_tokens) >= 6:
+            ctx_doc_ids = [str(getattr(c, "doc_id", "")) for c in contexts if getattr(c, "doc_id", None)]
+            expanded_tokens = self._extract_query_tokens(expand_query_terms(query, indexed_doc_ids=ctx_doc_ids))
+            ctx_text_tokens: Set[str] = set()
+            for c in contexts:
+                ctx_text_tokens.update(re.findall(r"\b[a-zA-Z0-9_-]{2,}\b", self._get_candidate_text(c).lower()))
+            if len(expanded_tokens & ctx_text_tokens) >= 1:
+                return False
 
         if len(stripped) > 200 and len(cleaned_tokens) >= 16:
             return False

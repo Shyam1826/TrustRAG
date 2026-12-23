@@ -45,7 +45,12 @@ def client(tmp_path_factory) -> TestClient:
     auth_store = AuthStore(db_path=tmp_dir / "users.db")
     set_auth_store(auth_store)
 
-    mock_pipeline = TrustRAGPipeline(generator_type="mock", qdrant_location=":memory:")
+    mock_pipeline = TrustRAGPipeline(
+        generator_type="mock",
+        qdrant_location=":memory:",
+        manifest=IngestionManifest(manifest_path=tmp_dir / "manifest.json"),
+        vault_state_path=tmp_dir / "vault_state.json",
+    )
     set_pipeline(mock_pipeline)
 
     test_client = TestClient(app)
@@ -54,7 +59,12 @@ def client(tmp_path_factory) -> TestClient:
         json={"username": "simple_tester", "password": "secret_password_123"},
     )
     assert reg.status_code == 200
-    token = reg.json()["access_token"]
+    reg_data = reg.json()
+    uploads_dir = tmp_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    auth_store.set_user_vault_dir(reg_data["user"]["id"], str(uploads_dir))
+
+    token = reg_data["access_token"]
     test_client.headers.update({"Authorization": f"Bearer {token}"})
     yield test_client
     set_auth_store(None)
