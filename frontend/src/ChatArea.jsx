@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Sparkles, Loader2, Database } from 'lucide-react';
+import { Send, Sparkles, Loader2, Database, FolderOpen } from 'lucide-react';
 import MessageItem from './MessageItem';
 
 export default function ChatArea({
@@ -12,6 +12,9 @@ export default function ChatArea({
   onInspectEvidence,
   activeThreadId = '',
   activeThreadTitle = '',
+  hasDocuments = false,
+  vaultRestoring = false,
+  vaultStatusMessage = '',
 }) {
   const [inputQuery, setInputQuery] = useState('');
   const messagesEndRef = useRef(null);
@@ -65,6 +68,12 @@ export default function ChatArea({
         </div>
 
         <div className="header-right">
+          {vaultRestoring && (
+            <div className="header-restoring-pill" title={vaultStatusMessage || 'Restoring memory & indexing vault...'}>
+              <Loader2 size={13} className="spin icon-cyan" />
+              <span>Restoring memory &amp; indexing vault...</span>
+            </div>
+          )}
           <div className="header-meta-pill" title="In-Memory DuckDB Analytical Engine Ready">
             <Database size={13} className="header-icon-accent" />
             <span>DuckDB SQL Engine</span>
@@ -83,13 +92,29 @@ export default function ChatArea({
         {messages.length === 0 ? (
           <div className="welcome-banner">
             <div className="welcome-glow-icon">
-              <Sparkles size={30} className="icon-cyan" />
+              {hasDocuments ? (
+                <Sparkles size={30} className="icon-cyan" />
+              ) : (
+                <FolderOpen size={30} className="icon-cyan" />
+              )}
             </div>
-            <h2 className="welcome-title">Enterprise Trust Observability Console</h2>
+            <h2 className="welcome-title">
+              {hasDocuments ? 'Enterprise Trust Observability Console' : 'Welcome to Your Isolated Vault'}
+            </h2>
             <p className="welcome-subtitle">
-              Every synthesized claim is verified via DeBERTa-v3 NLI against exact parent coordinates.
-              Inquiries outside indexed vault documentation dynamically trigger <strong>Knowledge Gap Detection</strong> with
-              disclaimed open-world routing.
+              {hasDocuments ? (
+                <>
+                  Every synthesized claim is verified via DeBERTa-v3 NLI against exact parent coordinates.
+                  Inquiries outside indexed vault documentation dynamically trigger <strong>Knowledge Gap Detection</strong> with
+                  disclaimed open-world routing.
+                </>
+              ) : (
+                <>
+                  Load a local folder path or drag-and-drop files (<code>.pdf</code>, <code>.csv</code>,{' '}
+                  <code>.md</code>, <code>.rtf</code>, <code>.docx</code>, <code>.xlsx</code>) in the{' '}
+                  <strong>Document Vault</strong> sidebar to ground answers in your private documents.
+                </>
+              )}
             </p>
           </div>
         ) : (
@@ -129,20 +154,24 @@ export default function ChatArea({
           <textarea
             ref={textareaRef}
             className="composer-textarea"
-            placeholder="Ask a question across indexed documents and tables (Enter to send)..."
+            placeholder={
+              vaultRestoring
+                ? 'Restoring memory & indexing vault — ready momentarily...'
+                : 'Ask a question across indexed documents and tables (Enter to send)...'
+            }
             value={inputQuery}
             onChange={(e) => setInputQuery(e.target.value)}
             onKeyDown={handleKeyDown}
             rows={1}
-            disabled={loading}
+            disabled={loading || vaultRestoring}
           />
           <button
             type="submit"
             className="btn-send"
-            disabled={!inputQuery.trim() || loading}
-            title="Send query"
+            disabled={!inputQuery.trim() || loading || vaultRestoring}
+            title={vaultRestoring ? 'Waiting for vault restoration...' : 'Send query'}
           >
-            {loading ? <Loader2 size={16} className="spin" /> : <Send size={16} />}
+            {loading || vaultRestoring ? <Loader2 size={16} className="spin" /> : <Send size={16} />}
           </button>
         </form>
         <div className="composer-hint font-mono">

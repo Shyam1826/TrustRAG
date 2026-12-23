@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import Sidebar from './Sidebar';
 import ChatArea from './ChatArea';
 import AuthScreen from './AuthScreen';
@@ -20,8 +20,9 @@ export default function App() {
       return null;
     }
   });
-  const [authChecking, setAuthChecking] = useState(() => Boolean(localStorage.getItem(TOKEN_STORAGE_KEY)));
   const [authNotice, setAuthNotice] = useState(null);
+  const [vaultStatus, setVaultStatus] = useState({ status: 'idle', message: '', progress: null });
+  const prevVaultStatusRef = useRef('idle');
 
   const [threads, setThreads] = useState([]);
   const [activeThreadId, setActiveThreadId] = useState('default_thread');
@@ -34,6 +35,8 @@ export default function App() {
   const [refreshStatus, setRefreshStatus] = useState(null);
   const [loadingFolder, setLoadingFolder] = useState(false);
   const [folderFeedback, setFolderFeedback] = useState(null);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [uploadFeedback, setUploadFeedback] = useState(null);
 
   // Inspector & Modal State
   const [activeProvenance, setActiveProvenance] = useState(null);
@@ -50,7 +53,10 @@ export default function App() {
     setTables([]);
     setActiveSourceDir('');
     setFolderFeedback(null);
+    setUploadFeedback(null);
     setRefreshStatus(null);
+    setVaultStatus({ status: 'idle', message: '', progress: null });
+    prevVaultStatusRef.current = 'idle';
     setActiveProvenance(null);
     setActiveAudit(null);
     setActiveEvidence(null);
@@ -150,16 +156,48 @@ export default function App() {
     [authFetch]
   );
 
-  // Verify stored JWT on startup & hydrate active user session
+  const fetchVaultStatus = useCallback(
+    async (explicitToken = null) => {
+      try {
+        const res = await authFetch(`${API_BASE}/vault/status`, {}, explicitToken);
+        if (res.ok) {
+          const data = await res.json();
+          const nextStatus = data.status || 'idle';
+          const prevStatus = prevVaultStatusRef.current;
+          prevVaultStatusRef.current = nextStatus;
+
+          setVaultStatus({
+            status: nextStatus,
+            message: data.message || '',
+            progress: data.progress || null,
+          });
+          if (data.active_source_dir) {
+            setActiveSourceDir(data.active_source_dir);
+          }
+
+          if (nextStatus === 'error' && data.message) {
+            setFolderFeedback({ type: 'error', message: data.message });
+          } else if (prevStatus === 'indexing' && nextStatus === 'ready') {
+            await fetchCatalogs(explicitToken);
+          }
+          return nextStatus;
+        }
+      } catch (err) {
+        console.error('Failed to fetch vault status:', err);
+      }
+      return null;
+    },
+    [authFetch, fetchCatalogs]
+  );
+
+  // Hydrate workspace immediately on token change without blocking UI
   useEffect(() => {
     let cancelled = false;
 
     const bootstrapSession = async () => {
       if (!token) {
-        setAuthChecking(false);
         return;
       }
-      setAuthChecking(true);
       try {
         const res = await fetch(`${API_BASE}/auth/me`, {
           headers: { Authorization: `Bearer ${token}` },
@@ -173,21 +211,23 @@ export default function App() {
           const me = await res.json();
           setCurrentUser(me);
           localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(me));
-          setActiveSourceDir(me.active_source_dir || '');
-          await fetchCatalogs(token);
-          const thList = await fetchThreads(token);
-          if (!cancelled) {
-            const initialThread = thList && thList.length > 0 ? thList[0].thread_id : 'default_thread';
-            setActiveThreadId(initialThread);
-            await fetchThreadMessages(initialThread, token);
+          if (me.active_source_dir) {
+            setActiveSourceDir(me.active_source_dir);
           }
         }
+        await Promise.all([
+          fetchCatalogs(token),
+          fetchVaultStatus(token),
+          fetchThreads(token).then(async (thList) => {
+            if (!cancelled) {
+              const initialThread = thList && thList.length > 0 ? thList[0].thread_id : 'default_thread';
+              setActiveThreadId(initialThread);
+              await fetchThreadMessages(initialThread, token);
+            }
+          }),
+        ]);
       } catch (err) {
         console.error('Failed to verify session:', err);
-      } finally {
-        if (!cancelled) {
-          setAuthChecking(false);
-        }
       }
     };
 
@@ -195,7 +235,18 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [token, fetchCatalogs, fetchThreads, fetchThreadMessages, handleUnauthorized]);
+  }, [token, fetchCatalogs, fetchThreads, fetchThreadMessages, fetchVaultStatus, handleUnauthorized]);
+
+  // Poll /api/vault/status every 1.5s while background restoration/indexing is active
+  useEffect(() => {
+    if (!token || vaultStatus.status !== 'indexing') {
+      return undefined;
+    }
+    const timer = setInterval(() => {
+      fetchVaultStatus(token);
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [token, vaultStatus.status, fetchVaultStatus]);
 
   const handleAuthSuccess = async (newToken, userObj) => {
     resetWorkspaceState();
@@ -233,6 +284,36 @@ export default function App() {
     fetchThreadMessages(threadId);
   };
 
+  // Handle Inline Thread Rename
+  const handleRenameThread = async (threadId, newTitle) => {
+    const cleanTitle = (newTitle || '').trim();
+    if (!cleanTitle) return;
+
+    const prevThreads = threads;
+    setThreads((prev) =>
+      prev.map((t) => (t.thread_id === threadId ? { ...t, title: cleanTitle } : t))
+    );
+
+    try {
+      const res = await authFetch(`${API_BASE}/threads/${encodeURIComponent(threadId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: cleanTitle }),
+      });
+      if (!res.ok && res.status !== 401) {
+        setThreads(prevThreads);
+      } else if (res.ok) {
+        const updated = await res.json();
+        setThreads((prev) =>
+          prev.map((t) => (t.thread_id === threadId ? { ...t, title: updated.title } : t))
+        );
+      }
+    } catch (err) {
+      console.error(`Failed to rename thread ${threadId}:`, err);
+      setThreads(prevThreads);
+    }
+  };
+
   // Handle Deleting a Thread
   const handleDeleteThread = async (threadId) => {
     try {
@@ -249,12 +330,26 @@ export default function App() {
             setActiveThreadId(nextThreadId);
             fetchThreadMessages(nextThreadId);
           } else {
-            handleNewChat();
+            await handleNewChat();
           }
         }
       }
     } catch (err) {
       console.error(`Failed to delete thread ${threadId}:`, err);
+    }
+  };
+
+  // Handle Clearing All Threads
+  const handleClearThreads = async () => {
+    try {
+      const res = await authFetch(`${API_BASE}/threads`, { method: 'DELETE' });
+      if (res.ok) {
+        setThreads([]);
+        setMessages([]);
+        await handleNewChat();
+      }
+    } catch (err) {
+      console.error('Failed to clear threads:', err);
     }
   };
 
@@ -271,13 +366,16 @@ export default function App() {
         setDocuments(data.documents || []);
         setTables(data.tables || []);
         setActiveSourceDir(data.active_source_dir || '');
-        setRefreshStatus(`Vault synced (${data.documents?.length || 0} doc${data.documents?.length === 1 ? '' : 's'})`);
+        setRefreshStatus({
+          isError: false,
+          message: `Vault synced (${data.documents?.length || 0} doc${data.documents?.length === 1 ? '' : 's'})`,
+        });
       } else if (res.status !== 401) {
-        setRefreshStatus('Sync failed');
+        setRefreshStatus({ isError: true, message: 'Sync failed' });
       }
     } catch (err) {
       console.error('Failed to sync vault:', err);
-      setRefreshStatus('Sync error');
+      setRefreshStatus({ isError: true, message: 'Sync error' });
     } finally {
       setRefreshing(false);
       setTimeout(() => setRefreshStatus(null), 4000);
@@ -305,7 +403,7 @@ export default function App() {
         }),
       });
       if (res.status === 401) return;
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         const resolvedDir = data.active_source_dir || trimmedPath;
         const count = data.indexed_files ?? 0;
@@ -331,6 +429,66 @@ export default function App() {
       });
     } finally {
       setLoadingFolder(false);
+    }
+  };
+
+  // Handle Drag-and-Drop / Browse File Upload
+  const handleUploadFiles = async (fileList) => {
+    if (!fileList || fileList.length === 0) return;
+    setUploadingFiles(true);
+    setUploadFeedback(null);
+
+    try {
+      const formData = new FormData();
+      fileList.forEach((f) => {
+        formData.append('files', f);
+      });
+
+      const res = await authFetch(`${API_BASE}/upload`, {
+        method: 'POST',
+        body: formData,
+      });
+      if (res.status === 401) return;
+
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (Array.isArray(data.documents)) {
+          setDocuments(data.documents);
+        }
+        if (Array.isArray(data.tables)) {
+          setTables(data.tables);
+        }
+        if (data.active_source_dir) {
+          setActiveSourceDir(data.active_source_dir);
+        }
+
+        const results = data.results || [];
+        const okCount = results.filter((r) => r.status === 'indexed').length || data.uploaded_count || 0;
+        const errCount = results.filter((r) => r.status === 'error').length;
+
+        setUploadFeedback({
+          type: errCount > 0 && okCount === 0 ? 'error' : 'success',
+          message:
+            errCount > 0
+              ? `Indexed ${okCount} file(s), ${errCount} failed.`
+              : `Uploaded & indexed ${okCount} file${okCount === 1 ? '' : 's'}.`,
+          details: results,
+        });
+        await fetchCatalogs();
+      } else {
+        setUploadFeedback({
+          type: 'error',
+          message: data.detail || 'Upload failed.',
+        });
+      }
+    } catch (err) {
+      console.error('Failed to upload files:', err);
+      setUploadFeedback({
+        type: 'error',
+        message: err.message || 'Network error during upload.',
+      });
+    } finally {
+      setUploadingFiles(false);
     }
   };
 
@@ -421,6 +579,8 @@ export default function App() {
       contexts: message.contexts || message.citations || [],
       activeDocKey: docKey,
       provenanceMap: message.provenance_map || {},
+      audits: message.audits || message.claims || [],
+      groundingMode: message.grounding_mode || 'closed_world',
     });
   };
 
@@ -429,21 +589,13 @@ export default function App() {
       contexts: message.contexts || message.citations || [],
       activeDocKey: message.contexts && message.contexts.length > 0 ? 'Doc-1' : null,
       provenanceMap: message.provenance_map || {},
+      audits: message.audits || message.claims || [],
+      groundingMode: message.grounding_mode || 'closed_world',
     });
   };
 
   if (!token || !currentUser) {
     return <AuthScreen onAuthSuccess={handleAuthSuccess} initialNotice={authNotice} />;
-  }
-
-  if (authChecking) {
-    return (
-      <div className="auth-screen">
-        <div className="auth-card glass-panel auth-loading-card">
-          <p className="auth-subtitle">Verifying TrustRAG session...</p>
-        </div>
-      </div>
-    );
   }
 
   const activeThreadObj = threads.find((t) => t.thread_id === activeThreadId);
@@ -462,7 +614,9 @@ export default function App() {
           activeThreadId={activeThreadId}
           onNewChat={handleNewChat}
           onSelectThread={handleSelectThread}
+          onRenameThread={handleRenameThread}
           onDeleteThread={handleDeleteThread}
+          onClearThreads={handleClearThreads}
           documents={documents}
           tables={tables}
           activeSourceDir={activeSourceDir}
@@ -472,6 +626,12 @@ export default function App() {
           onLoadFolder={handleLoadFolder}
           loadingFolder={loadingFolder}
           folderFeedback={folderFeedback}
+          onDismissFolderFeedback={() => setFolderFeedback(null)}
+          onUploadFiles={handleUploadFiles}
+          uploadingFiles={uploadingFiles}
+          uploadFeedback={uploadFeedback}
+          onDismissUploadFeedback={() => setUploadFeedback(null)}
+          vaultStatus={vaultStatus}
         />
 
         <ChatArea
@@ -483,6 +643,9 @@ export default function App() {
           onInspectEvidence={handleInspectWholeEvidence}
           activeThreadId={activeThreadId}
           activeThreadTitle={activeThreadTitle}
+          hasDocuments={documents.length > 0}
+          vaultRestoring={vaultStatus.status === 'indexing'}
+          vaultStatusMessage={vaultStatus.message}
         />
       </div>
 
@@ -496,6 +659,8 @@ export default function App() {
             setActiveEvidence((prev) => ({ ...prev, activeDocKey: key }))
           }
           provenanceMap={activeEvidence.provenanceMap}
+          audits={activeEvidence.audits}
+          groundingMode={activeEvidence.groundingMode}
         />
       )}
 

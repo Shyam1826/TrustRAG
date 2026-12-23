@@ -452,6 +452,14 @@ class AuthStore:
             )
             return cur.rowcount > 0
 
+    def delete_all_sessions(self, user_id: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM chat_sessions WHERE user_id = ?;",
+                (str(user_id),),
+            )
+            return int(cur.rowcount)
+
     def add_message(
         self,
         session_id: str,

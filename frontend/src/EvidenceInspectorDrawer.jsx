@@ -1,5 +1,16 @@
 import React, { useEffect, useRef } from 'react';
-import { X, Layers, FileText, Table, MapPin, ExternalLink, Bookmark, Sparkles, Compass } from 'lucide-react';
+import {
+  X,
+  Layers,
+  FileText,
+  Table,
+  MapPin,
+  Bookmark,
+  Sparkles,
+  Compass,
+  ShieldCheck,
+  AlertTriangle,
+} from 'lucide-react';
 
 export default function EvidenceInspectorDrawer({
   isOpen,
@@ -8,6 +19,8 @@ export default function EvidenceInspectorDrawer({
   activeDocKey = null,
   onSelectDocKey,
   provenanceMap = {},
+  audits = [],
+  groundingMode = 'closed_world',
 }) {
   const activeCardRef = useRef(null);
 
@@ -17,9 +30,19 @@ export default function EvidenceInspectorDrawer({
     }
   }, [activeDocKey, isOpen]);
 
+  useEffect(() => {
+    if (!isOpen || !onClose) return;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
-  // Determine active index from doc key like "Doc-1" -> index 0
   let activeIndex = -1;
   if (activeDocKey) {
     const match = activeDocKey.match(/\d+/);
@@ -39,6 +62,30 @@ export default function EvidenceInspectorDrawer({
     return { class: 'badge-dense', label: 'Dense Vector', icon: <Sparkles size={12} /> };
   };
 
+  const getVerificationBadge = (docTag) => {
+    if (groundingMode === 'open_world_fallback') {
+      return { class: 'badge-verify-warn', label: 'Unverified (Open World)', icon: <AlertTriangle size={11} /> };
+    }
+    const matchingAudits = (audits || []).filter(
+      (a) => a.cited_doc_id === docTag || (Array.isArray(a.citations) && a.citations.includes(docTag))
+    );
+    if (matchingAudits.length > 0) {
+      const hasContra = matchingAudits.some((a) => (a.verdict || a.label) === 'CONTRADICTED');
+      const entailedCount = matchingAudits.filter((a) => (a.verdict || a.label) === 'ENTAILED').length;
+      if (hasContra) {
+        return { class: 'badge-verify-warn', label: 'Contradiction Flagged', icon: <AlertTriangle size={11} /> };
+      }
+      if (entailedCount > 0) {
+        return {
+          class: 'badge-verify-pass',
+          label: `Verified (${entailedCount} Entailed)`,
+          icon: <ShieldCheck size={11} />,
+        };
+      }
+    }
+    return { class: 'badge-verify-pass', label: 'Grounded Candidate', icon: <ShieldCheck size={11} /> };
+  };
+
   return (
     <div className="drawer-backdrop" onClick={onClose}>
       <div className="evidence-drawer-panel glass-panel" onClick={(e) => e.stopPropagation()}>
@@ -47,13 +94,19 @@ export default function EvidenceInspectorDrawer({
           <div className="drawer-title-row">
             <Layers size={20} className="icon-cyan" />
             <div>
-              <h3 className="drawer-title">Evidence Inspector</h3>
+              <h3 className="drawer-title">Citation & Source Preview</h3>
               <p className="drawer-subtitle">
-                Retrieved grounding chunks & structural breadcrumbs ({contexts.length} candidates)
+                Retrieved grounding chunks & structural breadcrumbs ({contexts.length} candidate{contexts.length === 1 ? '' : 's'})
               </p>
             </div>
           </div>
-          <button className="icon-btn-close" onClick={onClose} aria-label="Close Evidence Inspector">
+          <button
+            type="button"
+            className="icon-btn-close"
+            onClick={onClose}
+            aria-label="Close Citation Preview"
+            title="Close (Esc)"
+          >
             <X size={18} />
           </button>
         </div>
@@ -63,9 +116,10 @@ export default function EvidenceInspectorDrawer({
           <div className="evidence-tabs-bar">
             {contexts.map((ctx, idx) => {
               const docTag = `Doc-${idx + 1}`;
-              const isSelected = activeDocKey === docTag || (activeIndex === idx);
+              const isSelected = activeDocKey === docTag || activeIndex === idx;
               return (
                 <button
+                  type="button"
                   key={idx}
                   className={`evidence-tab-btn ${isSelected ? 'active' : ''}`}
                   onClick={() => onSelectDocKey && onSelectDocKey(docTag)}
@@ -90,10 +144,14 @@ export default function EvidenceInspectorDrawer({
             <div className="evidence-cards-list">
               {contexts.map((ctx, idx) => {
                 const docTag = `Doc-${idx + 1}`;
-                const isSelected = activeDocKey === docTag || (activeIndex === idx);
+                const isSelected = activeDocKey === docTag || activeIndex === idx;
                 const matchBadge = getMatchTypeBadge(ctx.match_type);
+                const verifyBadge = getVerificationBadge(docTag);
                 const prov = ctx.provenance || provenanceMap[docTag] || null;
                 const scoreDisplay = typeof ctx.score === 'number' ? ctx.score.toFixed(3) : '1.000';
+                const chunkLabel = ctx.chunk_index !== null && ctx.chunk_index !== undefined
+                  ? `Chunk #${ctx.chunk_index}`
+                  : `Rank #${idx + 1}`;
 
                 return (
                   <div
@@ -108,8 +166,13 @@ export default function EvidenceInspectorDrawer({
                         <span className="chunk-tag-pill font-mono">[{docTag}]</span>
                         <span className="chunk-doc-title font-semibold">{ctx.doc_id || 'Document Chunk'}</span>
                         <span className="chunk-page-tag font-mono">Page {ctx.page_number || 1}</span>
+                        <span className="chunk-page-tag font-mono">{chunkLabel}</span>
                       </div>
                       <div className="chunk-meta-badges">
+                        <span className={`match-type-pill ${verifyBadge.class}`}>
+                          {verifyBadge.icon}
+                          {verifyBadge.label}
+                        </span>
                         <span className={`match-type-pill ${matchBadge.class}`}>
                           {matchBadge.icon}
                           {matchBadge.label}
@@ -123,9 +186,9 @@ export default function EvidenceInspectorDrawer({
                     {/* Structural Breadcrumb */}
                     <div className="structural-breadcrumb-row">
                       <Bookmark size={13} className="icon-faint" />
-                      <span className="breadcrumb-label">Structural Scope:</span>
+                      <span className="breadcrumb-label">Section:</span>
                       <span className="breadcrumb-path font-mono">
-                        [{ctx.breadcrumbs || ctx.section_name || 'Chapter 1 | General'}]
+                        [{ctx.breadcrumbs || ctx.section_name || 'General'}]
                       </span>
                     </div>
 
@@ -161,8 +224,8 @@ export default function EvidenceInspectorDrawer({
 
         {/* Footer */}
         <div className="drawer-footer">
-          <button className="btn-secondary full-width" onClick={onClose}>
-            Close Evidence Inspector
+          <button type="button" className="btn-secondary full-width" onClick={onClose}>
+            Close Source Preview (Esc)
           </button>
         </div>
       </div>

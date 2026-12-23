@@ -222,17 +222,79 @@ def test_multi_user_auth_vault_and_chat_isolation(tmp_path: Path) -> None:
         assert any(t["thread_id"] == bob_thread for t in bob_threads)
         assert not any(t["thread_id"] == alice_thread for t in bob_threads)
 
-        # Cross-user thread access/delete returns 404
+        # Cross-user thread access/rename/delete returns 404
         assert client.get(f"/api/threads/{bob_thread}/messages", headers=alice_headers).status_code == 404
+        assert client.patch(
+            f"/api/threads/{bob_thread}",
+            json={"title": "Hijacked Title"},
+            headers=alice_headers,
+        ).status_code == 404
         assert client.delete(f"/api/threads/{bob_thread}", headers=alice_headers).status_code == 404
 
-        # Login flow returns valid JWT and preserved active_source_dir
+        # Owner can rename own thread
+        rename_res = client.patch(
+            f"/api/threads/{alice_thread}",
+            json={"title": "Alice Security Audit"},
+            headers=alice_headers,
+        )
+        assert rename_res.status_code == 200
+        assert rename_res.json()["title"] == "Alice Security Audit"
+        alice_threads_after = client.get("/api/threads", headers=alice_headers).json()
+        assert any(t["thread_id"] == alice_thread and t["title"] == "Alice Security Audit" for t in alice_threads_after)
+
+        # Multi-file upload strictly scoped to Alice's vault (does not leak to Bob)
+        upload_res = client.post(
+            "/api/upload",
+            files=[
+                ("files", ("alice_notes.md", b"# Release Notes\nAll endpoints enforce Bearer JWT isolation.", "text/markdown")),
+                ("files", ("alice_bad.exe", b"binary", "application/octet-stream")),
+            ],
+            headers=alice_headers,
+        )
+        assert upload_res.status_code == 200
+        up_data = upload_res.json()
+        assert up_data["uploaded_count"] == 1
+        assert "alice_notes" in up_data["documents"]
+        assert "alice_notes" in client.get("/api/documents", headers=alice_headers).json()["documents"]
+        assert "alice_notes" not in client.get("/api/documents", headers=bob_headers).json()["documents"]
+
+        # Clear all threads for Alice does NOT delete Bob's threads
+        clear_res = client.delete("/api/threads", headers=alice_headers)
+        assert clear_res.status_code == 200
+        assert clear_res.json()["status"] == "cleared"
+        assert clear_res.json()["deleted_count"] >= 1
+        bob_threads_after = client.get("/api/threads", headers=bob_headers).json()
+        assert any(t["thread_id"] == bob_thread for t in bob_threads_after)
+
+        # Login flow returns valid JWT and preserved active_source_dir immediately
+        # Simulate cold memory after server restart for Alice while keeping users.db
+        pipeline._clear_user_index_state(user_id=res_alice.json()["user"]["id"])
+        pipeline._user_active_dirs.pop(res_alice.json()["user"]["id"], None)
+
         login_res = client.post(
             "/auth/login",
             json={"username": "alice", "password": "alice_secret_pw"},
         )
         assert login_res.status_code == 200
         assert login_res.json()["user"]["active_source_dir"] == str(dir_alice)
+        fresh_headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+
+        # Poll /api/vault/status until background warm-up reaches 'ready'
+        import time
+        final_status = None
+        for _ in range(50):
+            st_res = client.get("/api/vault/status", headers=fresh_headers)
+            assert st_res.status_code == 200
+            final_status = st_res.json()
+            if final_status["status"] == "ready":
+                break
+            time.sleep(0.05)
+
+        assert final_status is not None
+        assert final_status["status"] == "ready"
+        assert final_status["active_source_dir"] == str(dir_alice)
+        assert final_status["doc_count"] >= 1
+        assert "alice_handbook" in client.get("/api/documents", headers=fresh_headers).json()["documents"]
     finally:
         pipeline.close()
         set_pipeline(prev_pipeline)

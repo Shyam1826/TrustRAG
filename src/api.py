@@ -65,12 +65,17 @@ from src.auth import (
     get_current_user,
     set_auth_store,
 )
+from src.common.config import config
 from src.common.schemas import TrustAuditReport
 from src.main import TrustRAGPipeline
 
 # Pipeline Singleton Manager & Lock
 _pipeline_instance: Optional[TrustRAGPipeline] = None
 _pipeline_lock = threading.RLock()
+
+# Per-User Async Vault Restoration State
+_user_vault_status: Dict[str, Dict[str, Any]] = {}
+_vault_status_lock = threading.RLock()
 
 
 def get_pipeline() -> TrustRAGPipeline:
@@ -85,6 +90,8 @@ def set_pipeline(pipeline: TrustRAGPipeline) -> None:
     """Explicitly assign a pipeline instance (useful for testing and dependency injection)."""
     global _pipeline_instance
     _pipeline_instance = pipeline
+    with _vault_status_lock:
+        _user_vault_status.clear()
 
 
 def ensure_default_user(repo) -> None:
@@ -207,6 +214,15 @@ class ThreadDeleteResponse(BaseModel):
     thread_id: str
 
 
+class ThreadRenameRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=255, description="Updated conversation title")
+
+
+class ThreadClearResponse(BaseModel):
+    status: str
+    deleted_count: int
+
+
 class ChatRequest(BaseModel):
     query: str = Field(..., description="Natural language search query or follow-up question")
     thread_id: Optional[str] = Field("default_thread", description="Active thread session identifier")
@@ -219,6 +235,7 @@ class ContextItem(BaseModel):
     score: float
     breadcrumbs: str
     snippet: str
+    chunk_index: Optional[int] = None
     match_type: Optional[str] = "hybrid"
     text: Optional[str] = None
     provenance: Optional[Dict[str, Any]] = None
@@ -257,10 +274,23 @@ class ChatResponse(BaseModel):
     tabular_results: Optional[List[Dict[str, Any]]] = None
 
 
+class UploadFileResult(BaseModel):
+    filename: str
+    doc_id: str
+    chunks_indexed: int = 0
+    status: str = "indexed"
+    error: Optional[str] = None
+
+
 class UploadResponse(BaseModel):
     filename: str
     chunks_indexed: int
     doc_id: str
+    uploaded_count: int = 1
+    results: List[UploadFileResult] = Field(default_factory=list)
+    documents: List[str] = Field(default_factory=list)
+    tables: List[str] = Field(default_factory=list)
+    active_source_dir: str = ""
 
 
 class DocumentMetadataItem(BaseModel):
@@ -290,6 +320,14 @@ class VaultDirectoryResponse(BaseModel):
     tables: List[str] = Field(default_factory=list)
 
 
+class VaultStatusResponse(BaseModel):
+    status: str = "idle"  # "idle" | "indexing" | "ready" | "error"
+    message: str = ""
+    progress: Optional[str] = None
+    active_source_dir: str = ""
+    doc_count: int = 0
+
+
 class HealthResponse(BaseModel):
     status: str
     known_documents: List[str]
@@ -307,12 +345,105 @@ def _resolve_user_thread_id(raw_thread_id: Optional[str], user_id: str) -> tuple
     return cleaned, cleaned
 
 
+def _set_vault_status(
+    user_id: str,
+    status_val: str,
+    message: str = "",
+    progress: Optional[str] = None,
+) -> None:
+    """Update per-user vault restoration status in a thread-safe map."""
+    with _vault_status_lock:
+        _user_vault_status[str(user_id)] = {
+            "status": status_val,
+            "message": message,
+            "progress": progress,
+        }
+
+
+def _trigger_background_vault_restore(
+    pipeline: TrustRAGPipeline,
+    auth_store: AuthStore,
+    user_id: str,
+) -> bool:
+    """Start non-blocking background restoration of a user's saved vault directory if unloaded."""
+    uid = str(user_id)
+    saved_dir = auth_store.get_user_vault_dir(uid)
+
+    with _vault_status_lock:
+        current = _user_vault_status.get(uid)
+        if pipeline.get_user_active_dir(uid) is not None:
+            if not current or current.get("status") != "indexing":
+                doc_count = len(pipeline.get_user_doc_ids(uid))
+                _user_vault_status[uid] = {
+                    "status": "ready",
+                    "message": f"Vault ready ({doc_count} doc{'s' if doc_count == 1 else ''})",
+                    "progress": None,
+                }
+            return False
+
+        if not saved_dir:
+            if not current:
+                _user_vault_status[uid] = {
+                    "status": "idle",
+                    "message": "No vault folder configured yet.",
+                    "progress": None,
+                }
+            return False
+
+        target = Path(saved_dir)
+        if not target.exists() or not target.is_dir():
+            _user_vault_status[uid] = {
+                "status": "error",
+                "message": f"Saved vault directory not found: {saved_dir}",
+                "progress": None,
+            }
+            return False
+
+        if current and current.get("status") == "indexing":
+            return False
+
+        _user_vault_status[uid] = {
+            "status": "indexing",
+            "message": "Restoring memory & indexing vault...",
+            "progress": "Loading embeddings & tables",
+        }
+
+    def _run_restore() -> None:
+        try:
+            with _pipeline_lock:
+                if pipeline.get_user_active_dir(uid) is None:
+                    pipeline.ingest_directory(
+                        directory_path=str(target),
+                        force_reindex=False,
+                        clear_previous=False,
+                        user_id=uid,
+                        thread_id=None,
+                    )
+            doc_count = len(pipeline.get_user_doc_ids(uid))
+            _set_vault_status(
+                uid,
+                "ready",
+                f"Vault ready ({doc_count} doc{'s' if doc_count == 1 else ''})",
+                None,
+            )
+        except Exception as exc:
+            _set_vault_status(uid, "error", f"Failed to restore vault: {exc}", None)
+
+    worker = threading.Thread(
+        target=_run_restore,
+        name=f"vault-restore-{uid[:12]}",
+        daemon=True,
+    )
+    worker.start()
+    return True
+
+
 def _ensure_user_vault_loaded(
     pipeline: TrustRAGPipeline,
     auth_store: AuthStore,
     user_id: str,
 ) -> None:
-    """Hydrate a user's persisted vault directory into pipeline state if not yet loaded in memory."""
+    """Synchronously ensure a user's persisted vault directory is loaded before query execution."""
     saved_dir = auth_store.get_user_vault_dir(user_id)
     if not saved_dir:
         return
@@ -331,15 +462,26 @@ def _ensure_user_vault_loaded(
                 user_id=user_id,
                 thread_id=None,
             )
+            doc_count = len(pipeline.get_user_doc_ids(user_id))
+            _set_vault_status(
+                user_id,
+                "ready",
+                f"Vault ready ({doc_count} doc{'s' if doc_count == 1 else ''})",
+                None,
+            )
 
 
 def _build_document_list_response(
     pipeline: TrustRAGPipeline,
     user_id: str,
     auth_store: AuthStore,
+    sync_hydrate: bool = False,
 ) -> DocumentListResponse:
     """Build document & table catalog strictly scoped to the authenticated user."""
-    _ensure_user_vault_loaded(pipeline, auth_store, user_id)
+    if sync_hydrate:
+        _ensure_user_vault_loaded(pipeline, auth_store, user_id)
+    else:
+        _trigger_background_vault_restore(pipeline, auth_store, user_id)
 
     tables: List[str] = []
     if hasattr(pipeline, "tabular_store") and pipeline.tabular_store is not None:
@@ -410,6 +552,7 @@ def _serialize_audit_report(
         c_section = (ctx.section_name if hasattr(ctx, "section_name") else (ctx.get("section_name") if isinstance(ctx, dict) else "General")) or "General"
         c_text = ctx.text if hasattr(ctx, "text") else (ctx.get("text", "") if isinstance(ctx, dict) else "")
         c_match = getattr(ctx, "match_type", None) or (ctx.get("match_type") if isinstance(ctx, dict) else "dense")
+        c_chunk_idx = getattr(ctx, "chunk_index", None) if hasattr(ctx, "chunk_index") else (ctx.get("chunk_index") if isinstance(ctx, dict) else None)
 
         contexts_list.append(
             ContextItem(
@@ -418,6 +561,7 @@ def _serialize_audit_report(
                 score=round(float(c_score), 4),
                 breadcrumbs=str(c_section),
                 snippet=str(c_text[:300]) if c_text else "",
+                chunk_index=int(c_chunk_idx) if c_chunk_idx is not None else None,
                 match_type=str(c_match),
                 text=str(c_text),
                 provenance=prov_dict if isinstance(prov_dict, dict) else None,
@@ -586,10 +730,7 @@ def login_user(request: AuthLoginRequest) -> AuthTokenResponse:
         )
 
     pipeline = get_pipeline()
-    try:
-        _ensure_user_vault_loaded(pipeline, auth_store, user.id)
-    except Exception as e:
-        print(f"[Auth Login] Warning hydrating vault for '{user.username}': {e}")
+    _trigger_background_vault_restore(pipeline, auth_store, user.id)
 
     token = create_access_token(user_id=user.id, username=user.username, email=user.email)
     return AuthTokenResponse(
@@ -608,8 +749,10 @@ def login_user(request: AuthLoginRequest) -> AuthTokenResponse:
 @app.get("/auth/me", response_model=AuthUserResponse)
 @app.get("/api/auth/me", response_model=AuthUserResponse)
 def get_me(current_user: AuthenticatedUser = Depends(get_current_user)) -> AuthUserResponse:
-    """Return the authenticated user's profile and active vault directory."""
+    """Return the authenticated user's profile immediately and trigger async vault warm-up if needed."""
     auth_store = get_auth_store()
+    pipeline = get_pipeline()
+    _trigger_background_vault_restore(pipeline, auth_store, current_user.id)
     return AuthUserResponse(
         id=current_user.id,
         username=current_user.username,
@@ -623,6 +766,43 @@ def get_me(current_user: AuthenticatedUser = Depends(get_current_user)) -> AuthU
 # Protected Vault & Document Catalog Endpoints
 # ------------------------------------------------------------------------------
 
+@app.get("/api/vault/status", response_model=VaultStatusResponse)
+def get_vault_status(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> VaultStatusResponse:
+    """Return the current user's asynchronous vault restoration & indexing status."""
+    pipeline = get_pipeline()
+    auth_store = get_auth_store()
+    uid = current_user.id
+
+    _trigger_background_vault_restore(pipeline, auth_store, uid)
+
+    with _vault_status_lock:
+        entry = dict(_user_vault_status.get(uid) or {})
+
+    saved_dir = auth_store.get_user_vault_dir(uid)
+    mem_dir = pipeline.get_user_active_dir(uid)
+    active_dir = saved_dir or (str(mem_dir) if mem_dir else "")
+    doc_count = len(pipeline.get_user_doc_ids(uid))
+
+    status_val = entry.get("status")
+    if not status_val:
+        if mem_dir is not None:
+            status_val = "ready"
+        elif saved_dir:
+            status_val = "indexing"
+        else:
+            status_val = "idle"
+
+    return VaultStatusResponse(
+        status=status_val,
+        message=entry.get("message", ""),
+        progress=entry.get("progress"),
+        active_source_dir=active_dir,
+        doc_count=doc_count,
+    )
+
+
 @app.get("/api/documents", response_model=DocumentListResponse)
 def list_documents(
     current_user: AuthenticatedUser = Depends(get_current_user),
@@ -630,7 +810,7 @@ def list_documents(
     """Return indexed documents, source paths, active directory, and DuckDB tables for the current user."""
     pipeline = get_pipeline()
     auth_store = get_auth_store()
-    return _build_document_list_response(pipeline, current_user.id, auth_store)
+    return _build_document_list_response(pipeline, current_user.id, auth_store, sync_hydrate=False)
 
 
 @app.post("/api/documents/refresh", response_model=DocumentListResponse)
@@ -643,6 +823,7 @@ def refresh_documents(
     raw_dir = auth_store.get_user_vault_dir(current_user.id) or pipeline.get_user_active_dir(current_user.id)
 
     if raw_dir:
+        _set_vault_status(current_user.id, "indexing", "Restoring memory & indexing vault...", "Syncing vault")
         try:
             with _pipeline_lock:
                 pipeline.ingest_directory(
@@ -652,10 +833,18 @@ def refresh_documents(
                     user_id=current_user.id,
                     thread_id=None,
                 )
+            doc_count = len(pipeline.get_user_doc_ids(current_user.id))
+            _set_vault_status(
+                current_user.id,
+                "ready",
+                f"Vault synced ({doc_count} doc{'s' if doc_count == 1 else ''})",
+                None,
+            )
         except Exception as e:
             print(f"[API Refresh] Warning during manual refresh for '{current_user.id}': {e}")
+            _set_vault_status(current_user.id, "error", f"Sync failed: {e}", None)
 
-    return _build_document_list_response(pipeline, current_user.id, auth_store)
+    return _build_document_list_response(pipeline, current_user.id, auth_store, sync_hydrate=False)
 
 
 @app.post("/api/vault/set-directory", response_model=VaultDirectoryResponse)
@@ -702,6 +891,12 @@ def set_vault_directory(
         tables = pipeline.tabular_store.get_table_names(user_id=current_user.id, thread_id=None)
 
     user_docs = sorted(list(pipeline.get_user_doc_ids(current_user.id)))
+    _set_vault_status(
+        current_user.id,
+        "ready",
+        f"Vault ready ({len(user_docs)} doc{'s' if len(user_docs) == 1 else ''})",
+        None,
+    )
     indexed_files = getattr(pipeline, "last_indexed_file_count", 0)
     if indexed_files == 0:
         indexed_files = getattr(pipeline, "last_scanned_file_count", len(user_docs))
@@ -715,49 +910,132 @@ def set_vault_directory(
     )
 
 
-@app.post("/api/upload", response_model=UploadResponse, deprecated=True)
+@app.post("/api/upload", response_model=UploadResponse)
 async def upload_document(
-    file: UploadFile = File(...),
+    file: Optional[UploadFile] = File(None),
+    files: Optional[List[UploadFile]] = File(None),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> UploadResponse:
-    """Accept and ingest a file scoped strictly to the authenticated user."""
+    """Accept single or multi-file uploads scoped strictly to the authenticated user."""
+    incoming_files = [f for f in ([file] + (files or [])) if f is not None and f.filename]
+    if not incoming_files:
+        raise HTTPException(status_code=400, detail="At least one valid file with a filename must be uploaded.")
+
     pipeline = get_pipeline()
+    auth_store = get_auth_store()
+    allowed_exts = {e.lower() for e in config.ingestion.supported_extensions}
 
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="Uploaded file must have a valid filename.")
+    saved_dir_str = auth_store.get_user_vault_dir(current_user.id)
+    target_dir: Optional[Path] = None
+    if saved_dir_str:
+        cand_dir = Path(saved_dir_str)
+        if cand_dir.is_dir() and os.access(cand_dir, os.W_OK):
+            target_dir = cand_dir
 
-    safe_filename = Path(file.filename).name
-    user_upload_dir = Path("data/uploads") / current_user.id
-    user_upload_dir.mkdir(parents=True, exist_ok=True)
-    target_path = user_upload_dir / safe_filename
+    if target_dir is None:
+        target_dir = Path("data/uploads") / current_user.id
+        target_dir.mkdir(parents=True, exist_ok=True)
+        auth_store.set_user_vault_dir(current_user.id, str(target_dir))
+        pipeline.set_user_active_dir(current_user.id, target_dir)
 
-    try:
-        with open(target_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to save file: {e}")
-    finally:
-        await file.close()
+    results: List[UploadFileResult] = []
+    any_success = False
 
-    clean_stem = Path(safe_filename).stem.strip()
-    doc_id = clean_stem or "doc_uploaded"
+    for upload in incoming_files:
+        safe_filename = Path(upload.filename).name
+        ext = Path(safe_filename).suffix.lower()
+        clean_stem = Path(safe_filename).stem.strip() or "doc_uploaded"
 
-    try:
-        with _pipeline_lock:
-            chunks = pipeline.ingest_document(
-                file_path=str(target_path),
-                doc_id=doc_id,
-                user_id=current_user.id,
-                thread_id=None,
-                force_reindex=True,
+        if ext not in allowed_exts:
+            await upload.close()
+            results.append(
+                UploadFileResult(
+                    filename=safe_filename,
+                    doc_id=clean_stem,
+                    chunks_indexed=0,
+                    status="error",
+                    error=f"Unsupported file type '{ext}'. Allowed: {', '.join(sorted(allowed_exts))}",
+                )
             )
-        return UploadResponse(
-            filename=safe_filename,
-            chunks_indexed=len(chunks),
-            doc_id=doc_id,
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to ingest document: {e}")
+            continue
+
+        target_path = target_dir / safe_filename
+        try:
+            with open(target_path, "wb") as buffer:
+                shutil.copyfileobj(upload.file, buffer)
+        except Exception as e:
+            results.append(
+                UploadFileResult(
+                    filename=safe_filename,
+                    doc_id=clean_stem,
+                    chunks_indexed=0,
+                    status="error",
+                    error=f"Failed to save file: {e}",
+                )
+            )
+            continue
+        finally:
+            await upload.close()
+
+        try:
+            with _pipeline_lock:
+                if ext in (".csv", ".tsv", ".xlsx", ".xls") and hasattr(pipeline, "tabular_store") and pipeline.tabular_store is not None:
+                    pipeline.tabular_store.register_table_from_file(
+                        target_path,
+                        clean_stem,
+                        user_id=current_user.id,
+                        thread_id=None,
+                    )
+                chunks = pipeline.ingest_document(
+                    file_path=str(target_path),
+                    doc_id=clean_stem,
+                    user_id=current_user.id,
+                    thread_id=None,
+                    force_reindex=True,
+                )
+            any_success = True
+            results.append(
+                UploadFileResult(
+                    filename=safe_filename,
+                    doc_id=clean_stem,
+                    chunks_indexed=len(chunks),
+                    status="indexed",
+                )
+            )
+        except Exception as e:
+            results.append(
+                UploadFileResult(
+                    filename=safe_filename,
+                    doc_id=clean_stem,
+                    chunks_indexed=0,
+                    status="error",
+                    error=f"Failed to ingest document: {e}",
+                )
+            )
+
+    if not any_success and len(results) == 1:
+        raise HTTPException(status_code=400, detail=results[0].error or "Failed to upload document.")
+
+    catalog = _build_document_list_response(pipeline, current_user.id, auth_store, sync_hydrate=False)
+    _set_vault_status(
+        current_user.id,
+        "ready",
+        f"Vault ready ({len(catalog.documents)} doc{'s' if len(catalog.documents) == 1 else ''})",
+        None,
+    )
+    first_ok = next((r for r in results if r.status == "indexed"), results[0])
+    total_chunks = sum(r.chunks_indexed for r in results if r.status == "indexed")
+
+    return UploadResponse(
+        filename=first_ok.filename,
+        chunks_indexed=total_chunks if len(results) > 1 else first_ok.chunks_indexed,
+        doc_id=first_ok.doc_id,
+        uploaded_count=sum(1 for r in results if r.status == "indexed"),
+        results=results,
+        documents=catalog.documents,
+        tables=catalog.tables,
+        active_source_dir=catalog.active_source_dir,
+    )
 
 
 # ------------------------------------------------------------------------------
@@ -807,6 +1085,49 @@ def list_threads(
         )
         for s in sessions
     ]
+
+
+@app.patch("/api/threads/{thread_id}", response_model=ThreadItem)
+def rename_thread(
+    thread_id: str,
+    request: ThreadRenameRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> ThreadItem:
+    """Rename a chat session owned exclusively by the authenticated user."""
+    clean_title = (request.title or "").strip()
+    if not clean_title:
+        raise HTTPException(status_code=400, detail="Thread title cannot be empty.")
+
+    auth_store = get_auth_store()
+    _, scoped_id = _resolve_user_thread_id(thread_id, current_user.id)
+    updated = auth_store.update_session_title(scoped_id, current_user.id, clean_title)
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"Thread '{thread_id}' not found.")
+
+    pipeline = get_pipeline()
+    if hasattr(pipeline, "db_repo") and pipeline.db_repo is not None:
+        try:
+            pipeline.db_repo.update_thread_title(scoped_id, current_user.id, clean_title)
+        except Exception:
+            pass
+
+    sess = auth_store.get_session(scoped_id, current_user.id)
+    default_scoped = f"default_thread_{current_user.id}"
+    return ThreadItem(
+        thread_id="default_thread" if scoped_id == default_scoped else scoped_id,
+        title=sess["title"] if sess else clean_title,
+        created_at=sess["created_at"] if sess else "",
+    )
+
+
+@app.delete("/api/threads", response_model=ThreadClearResponse)
+def clear_all_threads(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> ThreadClearResponse:
+    """Delete all chat sessions owned by the authenticated user."""
+    auth_store = get_auth_store()
+    deleted_count = auth_store.delete_all_sessions(current_user.id)
+    return ThreadClearResponse(status="cleared", deleted_count=deleted_count)
 
 
 @app.delete("/api/threads/{thread_id}", response_model=ThreadDeleteResponse)

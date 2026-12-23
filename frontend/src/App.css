@@ -210,7 +210,8 @@
   flex-shrink: 0;
 }
 
-.thread-item:hover .btn-delete-thread {
+.thread-item:hover .btn-delete-thread,
+.thread-item.active .btn-delete-thread {
   opacity: 1;
 }
 
@@ -2392,4 +2393,195 @@
   border-color: rgba(248, 113, 113, 0.5);
   color: #fca5a5;
   background: rgba(127, 29, 29, 0.25);
+}
+
+/* Phase 1 Thread Rename/Delete, Dropzone & Verification Badges */
+.section-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-clear-threads {
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: transparent;
+  color: #94a3b8;
+  font-size: 0.66rem;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.btn-clear-threads:hover {
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fca5a5;
+  background: rgba(127, 29, 29, 0.22);
+}
+
+.thread-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  flex-shrink: 0;
+}
+
+.thread-item:hover .thread-item-actions,
+.thread-item.active .thread-item-actions {
+  opacity: 1;
+}
+
+.btn-rename-thread,
+.btn-thread-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  border-radius: 4px;
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.btn-rename-thread:hover,
+.btn-thread-action:hover {
+  color: #e2e8f0;
+  background: rgba(148, 163, 184, 0.14);
+}
+
+.btn-thread-action.confirm:hover {
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.16);
+}
+
+.thread-rename-input {
+  width: 100%;
+  padding: 3px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(99, 102, 241, 0.65);
+  background: rgba(2, 6, 23, 0.85);
+  color: #f8fafc;
+  font-size: 0.78rem;
+  outline: none;
+}
+
+.vault-dropzone {
+  margin: 8px 0 10px;
+  padding: 12px 10px;
+  border-radius: 8px;
+  border: 1px dashed rgba(99, 102, 241, 0.4);
+  background: rgba(15, 23, 42, 0.55);
+  cursor: pointer;
+  transition: all 0.18s ease;
+  text-align: center;
+}
+
+.vault-dropzone:hover,
+.vault-dropzone.is-dragging {
+  border-color: rgba(56, 189, 248, 0.85);
+  background: rgba(30, 41, 59, 0.72);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.15);
+}
+
+.vault-dropzone.is-uploading {
+  opacity: 0.75;
+  cursor: wait;
+}
+
+.dropzone-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.dropzone-label {
+  font-size: 0.74rem;
+  color: #cbd5e1;
+}
+
+.dropzone-label strong {
+  color: #38bdf8;
+}
+
+.dropzone-types {
+  font-size: 0.64rem;
+  color: #64748b;
+}
+
+.vault-feedback-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.upload-details-list {
+  margin-top: 4px;
+  font-size: 0.66rem;
+  opacity: 0.9;
+}
+
+.text-rose {
+  color: #fda4af;
+}
+
+.btn-dismiss-banner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.75;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.btn-dismiss-banner:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.vault-status-banner-mini.is-error {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.badge-verify-pass {
+  background: rgba(16, 185, 129, 0.15);
+  color: #34d399;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.badge-verify-warn {
+  background: rgba(245, 158, 11, 0.15);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+/* Async Vault Warm-up & Status Banner */
+.vault-restoring-banner {
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.header-restoring-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #bae6fd;
+  font-size: 0.74rem;
+  font-weight: 500;
 }
